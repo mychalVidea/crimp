@@ -725,7 +725,10 @@ impl DaemonState {
         self.in_flight_links
             .retain(|_, created_at| now.duration_since(*created_at) < IN_FLIGHT_LINK_TTL);
 
-        let actions = self.engine.plan_routes(&self.graph);
+        let in_flight_pairs: HashSet<(u32, u32)> = self.in_flight_links.keys().copied().collect();
+        let actions = self
+            .engine
+            .plan_routes_with_in_flight(&self.graph, &in_flight_pairs);
         let link_factory = self
             .link_factory
             .clone()
@@ -976,12 +979,16 @@ impl DaemonState {
         info!(link_id, persist, "Link ručně rozpojen");
 
         if persist && let Some((on, op, inn, inp)) = resolved_info {
-            let mut next_cfg = self.engine.config().clone();
-            let res =
-                record_manual_disconnect(&mut next_cfg, &on, &op, &inn, &inp, !sibling_exists);
-            if res != DisconnectPersistResult::NoChange {
-                self.save_and_apply_config(next_cfg)?;
-            }
+            let res = if sibling_exists {
+                DisconnectPersistResult::NoChange
+            } else {
+                let mut next_cfg = self.engine.config().clone();
+                let res = record_manual_disconnect(&mut next_cfg, &on, &op, &inn, &inp, true);
+                if res != DisconnectPersistResult::NoChange {
+                    self.save_and_apply_config(next_cfg)?;
+                }
+                res
+            };
             return Ok(match res {
                 DisconnectPersistResult::SavedDenyRule => {
                     "Odpojeno a trvale uloženo do rules.toml (po restartu se znovu nepřipojí)"

@@ -121,6 +121,15 @@ impl RuleEngine {
 
     #[must_use]
     pub fn plan_routes(&self, graph: &AudioGraph) -> Vec<RouteAction> {
+        self.plan_routes_with_in_flight(graph, &HashSet::new())
+    }
+
+    #[must_use]
+    pub fn plan_routes_with_in_flight(
+        &self,
+        graph: &AudioGraph,
+        in_flight_pairs: &HashSet<(u32, u32)>,
+    ) -> Vec<RouteAction> {
         let mut actions = Vec::new();
         let mut planned_destroys = HashSet::new();
         let mut planned_creates = HashSet::new();
@@ -129,6 +138,7 @@ impl RuleEngine {
             self.plan_single_route(
                 rule,
                 graph,
+                in_flight_pairs,
                 &mut planned_destroys,
                 &mut planned_creates,
                 &mut actions,
@@ -142,6 +152,7 @@ impl RuleEngine {
         &self,
         rule: &RouteRule,
         graph: &AudioGraph,
+        in_flight_pairs: &HashSet<(u32, u32)>,
         planned_destroys: &mut HashSet<u32>,
         planned_creates: &mut HashSet<(u32, u32)>,
         actions: &mut Vec<RouteAction>,
@@ -152,6 +163,13 @@ impl RuleEngine {
             .collect();
 
         if candidate_targets.is_empty() {
+            return;
+        }
+
+        let single_wire_only = rule.name.starts_with("Spojeno:")
+            || (rule.source.port_name.is_some() && rule.target.port_name.is_some());
+
+        if single_wire_only && has_matching_link_or_in_flight(rule, graph, in_flight_pairs) {
             return;
         }
 
@@ -185,6 +203,7 @@ impl RuleEngine {
                     if graph
                         .find_link_between_ports(out_port.id, in_port.id)
                         .is_some()
+                        || in_flight_pairs.contains(&(out_port.id, in_port.id))
                     {
                         continue;
                     }
@@ -211,6 +230,10 @@ impl RuleEngine {
                         });
                     }
                 }
+
+                if single_wire_only {
+                    break;
+                }
             }
 
             if rule.exclusive && has_any_valid_target {
@@ -227,6 +250,10 @@ impl RuleEngine {
                         });
                     }
                 }
+            }
+
+            if single_wire_only && has_any_valid_target {
+                break;
             }
         }
     }
@@ -476,6 +503,35 @@ pub fn record_manual_connect(
         target: dst_matcher,
     });
     true
+}
+
+fn has_matching_link_or_in_flight(
+    rule: &RouteRule,
+    graph: &AudioGraph,
+    in_flight_pairs: &HashSet<(u32, u32)>,
+) -> bool {
+    let live_match = graph.links().any(|link| {
+        graph.resolve_link(link.id).is_some_and(|resolved| {
+            matcher_matches_endpoint(&rule.source, resolved.output_node, resolved.output_port)
+                && matcher_matches_endpoint(&rule.target, resolved.input_node, resolved.input_port)
+        })
+    });
+    if live_match {
+        return true;
+    }
+
+    in_flight_pairs.iter().any(|&(out_port_id, in_port_id)| {
+        let Some(out_port) = graph.port(out_port_id) else {
+            return false;
+        };
+        let Some(in_port) = graph.port(in_port_id) else {
+            return false;
+        };
+        let out_node = graph.node(out_port.node_id);
+        let in_node = graph.node(in_port.node_id);
+        matcher_matches_endpoint(&rule.source, out_node, Some(out_port))
+            && matcher_matches_endpoint(&rule.target, in_node, Some(in_port))
+    })
 }
 
 fn filtered_ports<'a>(
@@ -1053,5 +1109,86 @@ mod tests {
         let engine = RuleEngine::new(cfg);
         let actions = engine.plan_routes(&graph);
         assert_eq!(actions.len(), 2);
+    }
+
+    #[test]
+    fn manual_point_to_point_route_does_not_spray_to_sibling_streams() {
+        let mut graph = AudioGraph::new();
+        let src_node = NodeInfo {
+            id: 118,
+            node_name: Some("vesktop".into()),
+            node_description: None,
+            application_name: Some("vesktop".into()),
+            media_class: Some("Stream/Output/Audio".into()),
+            node_latency: None,
+            node_rate: None,
+        };
+        let src_port = PortInfo {
+            id: 1181,
+            node_id: 118,
+            port_name: Some("output_FL".into()),
+            direction: PortDirection::Output,
+            channel: Some("FL".into()),
+        };
+        graph.upsert_node(src_node.clone());
+        graph.upsert_port(src_port.clone());
+
+        let obs_88 = NodeInfo {
+            id: 88,
+            node_name: Some("OBS".into()),
+            node_description: None,
+            application_name: Some("OBS".into()),
+            media_class: Some("Stream/Input/Audio".into()),
+            node_latency: None,
+            node_rate: None,
+        };
+        let obs_88_port = PortInfo {
+            id: 881,
+            node_id: 88,
+            port_name: Some("input_FL".into()),
+            direction: PortDirection::Input,
+            channel: Some("FL".into()),
+        };
+        let obs_101 = NodeInfo {
+            id: 101,
+            node_name: Some("OBS".into()),
+            node_description: None,
+            application_name: Some("OBS".into()),
+            media_class: Some("Stream/Input/Audio".into()),
+            node_latency: None,
+            node_rate: None,
+        };
+        let obs_101_port = PortInfo {
+            id: 1011,
+            node_id: 101,
+            port_name: Some("input_FL".into()),
+            direction: PortDirection::Input,
+            channel: Some("FL".into()),
+        };
+        graph.upsert_node(obs_88);
+        graph.upsert_port(obs_88_port);
+        graph.upsert_node(obs_101.clone());
+        graph.upsert_port(obs_101_port.clone());
+
+        let mut cfg = Config::default();
+        assert!(record_manual_connect(
+            &mut cfg,
+            &src_node,
+            &src_port,
+            &obs_101,
+            &obs_101_port
+        ));
+
+        let engine = RuleEngine::new(cfg);
+        let mut in_flight = HashSet::new();
+        in_flight.insert((1181u32, 1011u32));
+
+        // Kdyz uz je 118 -> 101 v in-flight / spojene, nesmi se pripojit sibling OBS #88.
+        let actions = engine.plan_routes_with_in_flight(&graph, &in_flight);
+        assert!(actions.is_empty());
+
+        // I po restartu (bez existujiciho linku) se pripoji nanejvys jeden par, ne vsechny sibling streamy.
+        let fresh_actions = engine.plan_routes(&graph);
+        assert_eq!(fresh_actions.len(), 1);
     }
 }
