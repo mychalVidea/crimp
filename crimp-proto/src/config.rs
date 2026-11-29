@@ -36,16 +36,24 @@ pub enum ConfigError {
 #[serde(default)]
 pub struct NodeMatcher {
     pub node_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_description: Option<String>,
     pub application_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_name: Option<String>,
     pub media_class: Option<String>,
     pub port_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<usize>,
 }
 
 impl NodeMatcher {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.node_name.is_none()
+            && self.node_description.is_none()
             && self.application_name.is_none()
+            && self.media_name.is_none()
             && self.media_class.is_none()
             && self.port_name.is_none()
     }

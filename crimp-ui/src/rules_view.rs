@@ -299,16 +299,20 @@ impl RulesViewState {
                     for (idx, alias) in cfg.alias.iter().enumerate() {
                         ui.horizontal(|ui| {
                             ui.colored_label(theme::HARDWARE_AMBER, "ALIAS");
-                            ui.label(format!(
-                                "{}  <-  {}",
-                                alias.display_name,
-                                alias
-                                    .matcher
-                                    .node_name
-                                    .as_deref()
-                                    .or(alias.matcher.application_name.as_deref())
-                                    .unwrap_or("*")
-                            ));
+                            let base = alias
+                                .matcher
+                                .node_name
+                                .as_deref()
+                                .or(alias.matcher.application_name.as_deref())
+                                .unwrap_or("*");
+                            let mut target_desc = base.to_string();
+                            if let Some(cls) = &alias.matcher.media_class {
+                                target_desc.push_str(&format!(" · {cls}"));
+                            }
+                            if let Some(inst) = alias.matcher.instance {
+                                target_desc.push_str(&format!(" · #{}", inst + 1));
+                            }
+                            ui.label(format!("{}  <-  {target_desc}", alias.display_name));
                             if ui.small_button("Smazat").clicked() {
                                 let mut next = cfg.clone();
                                 next.alias.remove(idx);

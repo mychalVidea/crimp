@@ -5,8 +5,9 @@ use crimp_proto::graph::{
 };
 use crimp_proto::ipc::{DaemonStatus, DefaultDeviceKind, DspOverrideChange, MetadataTarget};
 use crimp_proto::rules::{
-    DenyAction, DisconnectPersistResult, DspTarget, RouteAction, RuleEngine, endpoint_matcher,
-    has_other_matching_link, record_manual_connect, record_manual_disconnect,
+    DenyAction, DisconnectPersistResult, DspTarget, RouteAction, RuleEngine,
+    endpoint_matcher_in_graph, has_other_matching_link, record_manual_connect_in_graph,
+    record_manual_disconnect_in_graph,
 };
 use pipewire::core::Listener as CoreListener;
 use pipewire::link::Link;
@@ -442,6 +443,7 @@ impl DaemonState {
                         node_name: props.get("node.name").map(str::to_string),
                         node_description: props.get("node.description").map(str::to_string),
                         application_name: props.get("application.name").map(str::to_string),
+                        media_name: props.get("media.name").map(str::to_string),
                         media_class: props.get("media.class").map(str::to_string),
                         node_latency: props.get("node.latency").map(str::to_string),
                         node_rate: props.get("node.rate").map(str::to_string),
@@ -655,7 +657,8 @@ impl DaemonState {
             return false;
         };
 
-        if let DenyAction::DestroyLink { link_id, rule_name } = self.engine.evaluate_link(&resolved)
+        if let DenyAction::DestroyLink { link_id, rule_name } =
+            self.engine.evaluate_link_in_graph(&resolved, &self.graph)
         {
             let source_label = resolved.output_node.map_or_else(
                 || format!("node#{}", resolved.link.output_node_id),
@@ -834,7 +837,8 @@ impl DaemonState {
         }
 
         if !persist
-            && let Some(rule) = self.engine.find_deny_for_endpoints(
+            && let Some(rule) = self.engine.find_deny_for_endpoints_in_graph(
+                &self.graph,
                 Some(&out_node),
                 Some(&out_port),
                 Some(&in_node),
@@ -848,7 +852,8 @@ impl DaemonState {
         }
 
         if !persist
-            && let Some(rule) = self.engine.find_conflicting_exclusive_route(
+            && let Some(rule) = self.engine.find_conflicting_exclusive_route_in_graph(
+                &self.graph,
                 Some(&out_node),
                 Some(&out_port),
                 Some(&in_node),
@@ -885,7 +890,7 @@ impl DaemonState {
                         resolved.input_port,
                     )
                 {
-                    record_manual_disconnect(cfg, on, op, inn, inp, false);
+                    record_manual_disconnect_in_graph(cfg, &self.graph, on, op, inn, inp, false);
                 }
                 if let Err(err) = self.registry.destroy_global(old_id).into_result() {
                     warn!(old_id, error = ?err, "Nepodařilo se odpojit předchozí link ze stejného zdrojového uzlu");
@@ -924,7 +929,14 @@ impl DaemonState {
         }
 
         if let Some(mut cfg) = next_cfg {
-            let changed = record_manual_connect(&mut cfg, &out_node, &out_port, &in_node, &in_port);
+            let changed = record_manual_connect_in_graph(
+                &mut cfg,
+                &self.graph,
+                &out_node,
+                &out_port,
+                &in_node,
+                &in_port,
+            );
             if changed || replaced_count > 0 {
                 self.save_and_apply_config(cfg)?;
             }
@@ -978,8 +990,10 @@ impl DaemonState {
 
         let sibling_exists = if persist
             && let Some((on, op, inn, inp)) = &resolved_info
-            && let (Some(sm), Some(dm)) = (endpoint_matcher(on, op), endpoint_matcher(inn, inp))
-        {
+            && let (Some(sm), Some(dm)) = (
+                endpoint_matcher_in_graph(&self.graph, on, op),
+                endpoint_matcher_in_graph(&self.graph, inn, inp),
+            ) {
             has_other_matching_link(&self.graph, link_id, &sm, &dm)
         } else {
             false
@@ -997,7 +1011,15 @@ impl DaemonState {
                 DisconnectPersistResult::NoChange
             } else {
                 let mut next_cfg = self.engine.config().clone();
-                let res = record_manual_disconnect(&mut next_cfg, &on, &op, &inn, &inp, true);
+                let res = record_manual_disconnect_in_graph(
+                    &mut next_cfg,
+                    &self.graph,
+                    &on,
+                    &op,
+                    &inn,
+                    &inp,
+                    true,
+                );
                 if res != DisconnectPersistResult::NoChange {
                     self.save_and_apply_config(next_cfg)?;
                 }
@@ -1457,8 +1479,11 @@ impl DaemonState {
         let virtual_names: HashSet<String> = self.virtual_sinks.keys().cloned().collect();
         self.graph.snapshot_with_annotations(
             &virtual_names,
-            |resolved| self.engine.matching_route_for_link(resolved),
-            |node| self.engine.resolve_alias(node),
+            |resolved| {
+                self.engine
+                    .matching_route_for_link_in_graph(resolved, &self.graph)
+            },
+            |node| self.engine.resolve_alias_in_graph(node, &self.graph),
         )
     }
 

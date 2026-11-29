@@ -49,6 +49,8 @@ pub struct SavedLayout {
     pub scroll_mode: ScrollMode,
     #[serde(default = "default_true")]
     pub persist_topology: bool,
+    #[serde(default)]
+    pub stereo_link_mode: bool,
 }
 
 const fn default_true() -> bool {
@@ -64,6 +66,7 @@ impl Default for SavedLayout {
             hide_internal_and_midi: true,
             scroll_mode: ScrollMode::Auto,
             persist_topology: true,
+            stereo_link_mode: false,
         }
     }
 }

@@ -7,6 +7,9 @@ use crate::theme;
 use crimp_proto::config::{AliasRule, Config, DenyRule, NodeMatcher, RouteRule};
 use crimp_proto::graph::{GraphSnapshot, NodeSnapshot, PortInfo};
 use crimp_proto::ipc::{DefaultDeviceKind, IpcRequest};
+use crimp_proto::rules::{
+    exact_node_matcher_for_identities, matcher_matches_identity_list, node_instance_position,
+};
 use crimp_proto::telemetry::{AudioHealthSnapshot, NodeActivityState, NodeVolumeState};
 use egui::epaint::{CubicBezierShape, PathStroke, Shadow};
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
@@ -90,6 +93,7 @@ impl Default for PatchbayState {
         let hide_internal_and_midi = saved.hide_internal_and_midi;
         let scroll_mode = saved.scroll_mode;
         let persist_topology = saved.persist_topology;
+        let stereo_link_mode = saved.stereo_link_mode;
         Self {
             positions: HashMap::new(),
             saved,
@@ -99,7 +103,7 @@ impl Default for PatchbayState {
             hide_internal_and_midi,
             scroll_mode,
             persist_topology,
-            stereo_link_mode: false,
+            stereo_link_mode,
             last_wheel_was_point: true,
             pending_zoom_step: None,
             layout_dirty_since: None,
@@ -134,6 +138,7 @@ impl PatchbayState {
         self.saved.hide_internal_and_midi = self.hide_internal_and_midi;
         self.saved.scroll_mode = self.scroll_mode;
         self.saved.persist_topology = self.persist_topology;
+        self.saved.stereo_link_mode = self.stereo_link_mode;
         save_layout(&self.saved);
         self.layout_dirty_since = None;
     }
@@ -147,6 +152,7 @@ impl PatchbayState {
         self.hide_internal_and_midi = self.saved.hide_internal_and_midi;
         self.scroll_mode = self.saved.scroll_mode;
         self.persist_topology = self.saved.persist_topology;
+        self.stereo_link_mode = self.saved.stereo_link_mode;
         self.needs_fit = self.saved.node_positions.is_empty();
         self.layout_dirty_since = None;
     }
@@ -415,6 +421,7 @@ impl PatchbayState {
                 .clicked()
             {
                 self.stereo_link_mode = !self.stereo_link_mode;
+                self.mark_dirty();
             }
             let undo_tip = self
                 .undo_stack
@@ -825,7 +832,7 @@ impl PatchbayState {
                 theme::TEXT_PRIMARY,
             );
 
-            let subtitle = node_subtitle(node);
+            let subtitle = node_subtitle(graph, node);
             painter.text(
                 Pos2::new(title_x, header_rect.top() + 30.0 * self.zoom),
                 Align2::LEFT_CENTER,
@@ -1468,8 +1475,10 @@ impl PatchbayState {
                             next.deny.push(DenyRule {
                                 name: format!("Block {} -> {}", src.label, dst.label),
                                 enabled: true,
-                                source: node_to_matcher(src),
-                                target: node_to_matcher(dst),
+                                source: node_to_exact_alias_matcher(graph, src)
+                                    .unwrap_or_else(|| node_to_matcher(src)),
+                                target: node_to_exact_alias_matcher(graph, dst)
+                                    .unwrap_or_else(|| node_to_matcher(dst)),
                             });
                             client.send_command(IpcRequest::SaveConfig { config: next });
                         }
@@ -1479,8 +1488,10 @@ impl PatchbayState {
                                 name: format!("Route {} -> {}", src.label, dst.label),
                                 enabled: true,
                                 exclusive: true,
-                                source: node_to_matcher(src),
-                                target: node_to_matcher(dst),
+                                source: node_to_exact_alias_matcher(graph, src)
+                                    .unwrap_or_else(|| node_to_matcher(src)),
+                                target: node_to_exact_alias_matcher(graph, dst)
+                                    .unwrap_or_else(|| node_to_matcher(dst)),
                             });
                             client.send_command(IpcRequest::SaveConfig { config: next });
                         }
@@ -1505,7 +1516,7 @@ impl PatchbayState {
             theme::card_frame().show(ui, |ui| {
                 ui.label(egui::RichText::new(&node.label).strong().size(15.0));
                 ui.label(
-                    egui::RichText::new(node_subtitle(node))
+                    egui::RichText::new(node_subtitle(graph, node))
                         .size(11.5)
                         .color(theme::TEXT_MUTED),
                 );
@@ -1523,6 +1534,13 @@ impl PatchbayState {
                         ui.label(egui::RichText::new("app.name").color(theme::TEXT_MUTED));
                         ui.label(node.application_name.as_deref().unwrap_or("-"));
                         ui.end_row();
+                        if let Some(mname) = &node.media_name
+                            && !mname.trim().is_empty()
+                        {
+                            ui.label(egui::RichText::new("media.name").color(theme::TEXT_MUTED));
+                            ui.label(truncate_label(mname, 22));
+                            ui.end_row();
+                        }
                         ui.label(egui::RichText::new("media.class").color(theme::TEXT_MUTED));
                         ui.label(node.media_class.as_deref().unwrap_or("-"));
                         ui.end_row();
@@ -1595,27 +1613,43 @@ impl PatchbayState {
 
                 if let Some(cfg) = config {
                     ui.add_space(10.0);
+                    let inst_info = node_instance_position(
+                        node.identity(),
+                        graph.nodes.iter().map(NodeSnapshot::identity),
+                    );
                     ui.label(
                         egui::RichText::new("Vlastní pojmenování (Alias)")
                             .size(12.0)
                             .color(theme::TEXT_MUTED),
                     )
                     .on_hover_text(
-                        "Přejmenuje tento proces/zařízení jen pro přehlednost v Crimpu. Interně se stále použije pravý PipeWire název.",
+                        "Přejmenuje pouze tento konkrétní uzel/výstup pro přehlednost v Crimpu (přežije i restart OBS/PC). Interně se stále použije pravý PipeWire název.",
                     );
+                    if let Some((idx, count)) = inst_info
+                        && (count > 1 || node.identity().is_stream())
+                    {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Platí jen pro tuto instanci (#{} z {count}) · uloží se trvale.",
+                                idx + 1
+                            ))
+                            .size(10.5)
+                            .color(theme::TEXT_SUBTLE),
+                        );
+                    }
                     let alias_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.alias_input)
                             .desired_width(240.0)
-                            .hint_text("Např. Minecraft nebo Sluchátka"),
+                            .hint_text("Např. OBS Hra nebo Sluchátka"),
                     );
                     let enter_save = alias_resp.lost_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
                         if (ui.button("Uložit název").clicked() || enter_save)
                             && !self.alias_input.trim().is_empty()
+                            && let Some(matcher) = node_to_exact_alias_matcher(graph, node)
                         {
                             let new_name = self.alias_input.trim().to_string();
-                            let matcher = node_to_exact_alias_matcher(node);
                             let mut next = cfg.clone();
                             next.alias.retain(|a| a.matcher != matcher);
                             next.alias.push(AliasRule {
@@ -1625,9 +1659,21 @@ impl PatchbayState {
                             client.send_command(IpcRequest::SaveConfig { config: next });
                         }
                         if node.has_custom_alias && ui.button("Původní název").clicked() {
-                            let matcher = node_to_exact_alias_matcher(node);
                             let mut next = cfg.clone();
-                            next.alias.retain(|a| a.matcher != matcher);
+                            if let Some(matcher) = node_to_exact_alias_matcher(graph, node) {
+                                let before = next.alias.len();
+                                next.alias.retain(|a| a.matcher != matcher);
+                                if next.alias.len() == before {
+                                    next.alias.retain(|a| {
+                                        !(a.matcher.instance.is_none()
+                                            && matcher_matches_identity_list(
+                                                &a.matcher,
+                                                node.identity(),
+                                                graph.nodes.iter().map(NodeSnapshot::identity),
+                                            ))
+                                    });
+                                }
+                            }
                             self.alias_input.clear();
                             client.send_command(IpcRequest::SaveConfig { config: next });
                         }
@@ -1880,13 +1926,12 @@ fn apply_undo_link_ops(ops: &[UndoLinkOp], graph: &GraphSnapshot, client: &Crimp
     }
 }
 
-fn node_to_exact_alias_matcher(node: &NodeSnapshot) -> NodeMatcher {
-    NodeMatcher {
-        node_name: node.node_name.clone(),
-        application_name: node.application_name.clone(),
-        media_class: node.media_class.clone(),
-        port_name: None,
-    }
+fn node_to_exact_alias_matcher(graph: &GraphSnapshot, node: &NodeSnapshot) -> Option<NodeMatcher> {
+    exact_node_matcher_for_identities(
+        node.identity(),
+        graph.nodes.iter().map(NodeSnapshot::identity),
+        None,
+    )
 }
 
 fn is_internal_or_midi_node(node: &NodeSnapshot) -> bool {
@@ -1963,14 +2008,21 @@ fn node_accent_color(node: &NodeSnapshot) -> Color32 {
     }
 }
 
-fn node_subtitle(node: &NodeSnapshot) -> String {
+fn node_subtitle(graph: &GraphSnapshot, node: &NodeSnapshot) -> String {
+    let instance_suffix = node_instance_position(
+        node.identity(),
+        graph.nodes.iter().map(NodeSnapshot::identity),
+    )
+    .and_then(|(idx, count)| (count > 1).then(|| format!("  ·  [{}/{}]", idx + 1, count)))
+    .unwrap_or_default();
+
     if node.has_custom_alias
         && let Some(orig) = &node.node_name
     {
-        return format!("{orig}  ·  #{}", node.id);
+        return format!("{orig}{instance_suffix}  ·  #{}", node.id);
     }
     if node.is_virtual_crimp {
-        return format!("Virtual Bus  ·  #{}", node.id);
+        return format!("Virtual Bus{instance_suffix}  ·  #{}", node.id);
     }
     let kind = match node.media_class.as_deref().unwrap_or("") {
         "Stream/Output/Audio" => "Audio Stream",
@@ -1981,7 +2033,7 @@ fn node_subtitle(node: &NodeSnapshot) -> String {
         other if !other.is_empty() => other,
         _ => "PipeWire Node",
     };
-    format!("{kind}  ·  #{}", node.id)
+    format!("{kind}{instance_suffix}  ·  #{}", node.id)
 }
 
 fn node_to_matcher(node: &NodeSnapshot) -> NodeMatcher {

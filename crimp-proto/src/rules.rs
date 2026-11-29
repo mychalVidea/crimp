@@ -1,5 +1,7 @@
 use crate::config::{Config, DenyRule, NodeMatcher, RouteRule};
-use crate::graph::{AudioGraph, LinkInfo, NodeInfo, PortDirection, PortInfo, ResolvedLink};
+use crate::graph::{
+    AudioGraph, LinkInfo, NodeIdentityRef, NodeInfo, PortDirection, PortInfo, ResolvedLink,
+};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,11 +54,29 @@ impl RuleEngine {
 
     #[must_use]
     pub fn evaluate_link(&self, link: &ResolvedLink<'_>) -> DenyAction {
-        if let Some(rule) = self.find_matching_deny(
+        self.evaluate_link_opt_graph(link, None)
+    }
+
+    #[must_use]
+    pub fn evaluate_link_in_graph(
+        &self,
+        link: &ResolvedLink<'_>,
+        graph: &AudioGraph,
+    ) -> DenyAction {
+        self.evaluate_link_opt_graph(link, Some(graph))
+    }
+
+    fn evaluate_link_opt_graph(
+        &self,
+        link: &ResolvedLink<'_>,
+        graph: Option<&AudioGraph>,
+    ) -> DenyAction {
+        if let Some(rule) = self.find_matching_deny_opt_graph(
             link.output_node,
             link.output_port,
             link.input_node,
             link.input_port,
+            graph,
         ) {
             return DenyAction::DestroyLink {
                 link_id: link.link.id,
@@ -75,7 +95,25 @@ impl RuleEngine {
         input_node: Option<&NodeInfo>,
         input_port: Option<&PortInfo>,
     ) -> Option<&DenyRule> {
-        self.find_matching_deny(output_node, output_port, input_node, input_port)
+        self.find_matching_deny_opt_graph(output_node, output_port, input_node, input_port, None)
+    }
+
+    #[must_use]
+    pub fn find_deny_for_endpoints_in_graph(
+        &self,
+        graph: &AudioGraph,
+        output_node: Option<&NodeInfo>,
+        output_port: Option<&PortInfo>,
+        input_node: Option<&NodeInfo>,
+        input_port: Option<&PortInfo>,
+    ) -> Option<&DenyRule> {
+        self.find_matching_deny_opt_graph(
+            output_node,
+            output_port,
+            input_node,
+            input_port,
+            Some(graph),
+        )
     }
 
     /// Vrátí zapnuté exkluzivní `[[route]]` pravidlo ze stejného zdroje, které míří jinam než na cíl
@@ -88,26 +126,92 @@ impl RuleEngine {
         input_node: Option<&NodeInfo>,
         input_port: Option<&PortInfo>,
     ) -> Option<&RouteRule> {
+        self.find_conflicting_exclusive_route_opt_graph(
+            output_node,
+            output_port,
+            input_node,
+            input_port,
+            None,
+        )
+    }
+
+    #[must_use]
+    pub fn find_conflicting_exclusive_route_in_graph(
+        &self,
+        graph: &AudioGraph,
+        output_node: Option<&NodeInfo>,
+        output_port: Option<&PortInfo>,
+        input_node: Option<&NodeInfo>,
+        input_port: Option<&PortInfo>,
+    ) -> Option<&RouteRule> {
+        self.find_conflicting_exclusive_route_opt_graph(
+            output_node,
+            output_port,
+            input_node,
+            input_port,
+            Some(graph),
+        )
+    }
+
+    fn find_conflicting_exclusive_route_opt_graph(
+        &self,
+        output_node: Option<&NodeInfo>,
+        output_port: Option<&PortInfo>,
+        input_node: Option<&NodeInfo>,
+        input_port: Option<&PortInfo>,
+        graph: Option<&AudioGraph>,
+    ) -> Option<&RouteRule> {
         self.config
             .route
             .iter()
             .filter(|rule| rule.enabled && rule.exclusive)
             .find(|rule| {
-                matcher_matches_endpoint(&rule.source, output_node, output_port)
-                    && !matcher_matches_endpoint(&rule.target, input_node, input_port)
+                matcher_matches_endpoint_opt_graph(&rule.source, output_node, output_port, graph)
+                    && !matcher_matches_endpoint_opt_graph(
+                        &rule.target,
+                        input_node,
+                        input_port,
+                        graph,
+                    )
             })
     }
 
     /// Vrátí název zapnutého `[[route]]` pravidla, které odpovídá existujícímu linku.
     #[must_use]
     pub fn matching_route_for_link(&self, link: &ResolvedLink<'_>) -> Option<String> {
+        self.matching_route_for_link_opt_graph(link, None)
+    }
+
+    #[must_use]
+    pub fn matching_route_for_link_in_graph(
+        &self,
+        link: &ResolvedLink<'_>,
+        graph: &AudioGraph,
+    ) -> Option<String> {
+        self.matching_route_for_link_opt_graph(link, Some(graph))
+    }
+
+    fn matching_route_for_link_opt_graph(
+        &self,
+        link: &ResolvedLink<'_>,
+        graph: Option<&AudioGraph>,
+    ) -> Option<String> {
         self.config
             .route
             .iter()
             .filter(|rule| rule.enabled)
             .find(|rule| {
-                matcher_matches_endpoint(&rule.source, link.output_node, link.output_port)
-                    && matcher_matches_endpoint(&rule.target, link.input_node, link.input_port)
+                matcher_matches_endpoint_opt_graph(
+                    &rule.source,
+                    link.output_node,
+                    link.output_port,
+                    graph,
+                ) && matcher_matches_endpoint_opt_graph(
+                    &rule.target,
+                    link.input_node,
+                    link.input_port,
+                    graph,
+                )
             })
             .map(|rule| rule.name.clone())
     }
@@ -118,24 +222,49 @@ impl RuleEngine {
         self.config
             .alias
             .iter()
+            .filter(|a| a.matcher.instance.is_none())
             .rfind(|a| matcher_matches_node(&a.matcher, node))
             .map(|a| a.display_name.clone())
     }
 
-    fn find_matching_deny(
+    /// Vrátí uživatelský alias uzlu v kontextu grafu (upřednostní pravidla s konkrétní `instance`).
+    #[must_use]
+    pub fn resolve_alias_in_graph(&self, node: &NodeInfo, graph: &AudioGraph) -> Option<String> {
+        self.config
+            .alias
+            .iter()
+            .filter(|a| a.matcher.instance.is_some())
+            .rfind(|a| matcher_matches_node_in_graph(&a.matcher, node, graph))
+            .or_else(|| {
+                self.config
+                    .alias
+                    .iter()
+                    .filter(|a| a.matcher.instance.is_none())
+                    .rfind(|a| matcher_matches_node_in_graph(&a.matcher, node, graph))
+            })
+            .map(|a| a.display_name.clone())
+    }
+
+    fn find_matching_deny_opt_graph(
         &self,
         output_node: Option<&NodeInfo>,
         output_port: Option<&PortInfo>,
         input_node: Option<&NodeInfo>,
         input_port: Option<&PortInfo>,
+        graph: Option<&AudioGraph>,
     ) -> Option<&DenyRule> {
         self.config
             .deny
             .iter()
             .filter(|rule| rule.enabled)
             .find(|rule| {
-                matcher_matches_endpoint(&rule.source, output_node, output_port)
-                    && matcher_matches_endpoint(&rule.target, input_node, input_port)
+                matcher_matches_endpoint_opt_graph(&rule.source, output_node, output_port, graph)
+                    && matcher_matches_endpoint_opt_graph(
+                        &rule.target,
+                        input_node,
+                        input_port,
+                        graph,
+                    )
             })
     }
 
@@ -179,7 +308,7 @@ impl RuleEngine {
     ) {
         let candidate_targets: Vec<&NodeInfo> = graph
             .nodes()
-            .filter(|node| matcher_matches_node(&rule.target, node))
+            .filter(|node| matcher_matches_node_in_graph(&rule.target, node, graph))
             .collect();
 
         if candidate_targets.is_empty() {
@@ -194,7 +323,7 @@ impl RuleEngine {
         }
 
         for source_node in graph.nodes() {
-            if !matcher_matches_node(&rule.source, source_node) {
+            if !matcher_matches_node_in_graph(&rule.source, source_node, graph) {
                 continue;
             }
 
@@ -229,11 +358,12 @@ impl RuleEngine {
                     }
 
                     if self
-                        .find_matching_deny(
+                        .find_matching_deny_opt_graph(
                             Some(source_node),
                             Some(out_port),
                             Some(target_node),
                             Some(in_port),
+                            Some(graph),
                         )
                         .is_some()
                     {
@@ -266,15 +396,17 @@ impl RuleEngine {
                             self.config.route.iter().any(|other| {
                                 other.enabled
                                     && !std::ptr::eq(other, rule)
-                                    && matcher_matches_endpoint(
+                                    && matcher_matches_endpoint_in_graph(
                                         &other.source,
                                         res.output_node,
                                         res.output_port,
+                                        graph,
                                     )
-                                    && matcher_matches_endpoint(
+                                    && matcher_matches_endpoint_in_graph(
                                         &other.target,
                                         res.input_node,
                                         res.input_port,
+                                        graph,
                                     )
                             })
                         });
@@ -312,7 +444,7 @@ impl RuleEngine {
             .filter(|(_, profile)| {
                 graph
                     .nodes()
-                    .any(|node| matcher_matches_node(&profile.source, node))
+                    .any(|node| matcher_matches_node_in_graph(&profile.source, node, graph))
             })
             .max_by(|(idx_a, a), (idx_b, b)| {
                 a.priority.cmp(&b.priority).then_with(|| idx_b.cmp(idx_a))
@@ -351,20 +483,75 @@ pub enum DisconnectPersistResult {
     NoChange,
 }
 
+fn non_empty_owned(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Spočítá 0-based pořadí uzlu mezi všemi uzly se stejnými identifikačními vlastnostmi
+/// (seřazeno podle `id`) a celkový počet takových sourozenců.
+#[must_use]
+pub fn node_instance_position<'a>(
+    target: NodeIdentityRef<'a>,
+    all_nodes: impl Iterator<Item = NodeIdentityRef<'a>>,
+) -> Option<(usize, usize)> {
+    let mut group: Vec<u32> = all_nodes
+        .filter(|cand| target.same_base_identity(cand))
+        .map(|cand| cand.id)
+        .collect();
+    group.sort_unstable();
+    group.dedup();
+    let idx = group.iter().position(|&id| id == target.id)?;
+    Some((idx, group.len()))
+}
+
+/// Vytvoří přesný `NodeMatcher` pro konkrétní uzel (včetně `node_description`, `media_name` a `instance`,
+/// pokud jde o stream nebo existuje více identických uzlů se stejným jménem).
+#[must_use]
+pub fn exact_node_matcher_for_identities<'a>(
+    target: NodeIdentityRef<'a>,
+    all_nodes: impl Iterator<Item = NodeIdentityRef<'a>>,
+    port_name: Option<&str>,
+) -> Option<NodeMatcher> {
+    let instance = node_instance_position(target, all_nodes)
+        .and_then(|(idx, count)| (target.is_stream() || count > 1).then_some(idx));
+    let matcher = NodeMatcher {
+        node_name: non_empty_owned(target.node_name),
+        node_description: non_empty_owned(target.node_description),
+        application_name: non_empty_owned(target.application_name),
+        media_name: non_empty_owned(target.media_name),
+        media_class: non_empty_owned(target.media_class),
+        port_name: non_empty_owned(port_name),
+        instance,
+    };
+    (!matcher.is_empty()).then_some(matcher)
+}
+
 /// Vytvoří přesný matcher koncového portu (`node_name` + `application_name` + `media_class` + `port_name`),
 /// který přežije restart aplikací i změnu číselných PipeWire ID.
 #[must_use]
 pub fn endpoint_matcher(node: &NodeInfo, port: &PortInfo) -> Option<NodeMatcher> {
-    let matcher = NodeMatcher {
-        node_name: node.node_name.clone().filter(|s| !s.trim().is_empty()),
-        application_name: node
-            .application_name
-            .clone()
-            .filter(|s| !s.trim().is_empty()),
-        media_class: node.media_class.clone().filter(|s| !s.trim().is_empty()),
-        port_name: port.port_name.clone().filter(|s| !s.trim().is_empty()),
-    };
-    (!matcher.is_empty()).then_some(matcher)
+    exact_node_matcher_for_identities(
+        node.identity(),
+        std::iter::empty(),
+        port.port_name.as_deref(),
+    )
+}
+
+/// Vytvoří přesný matcher koncového portu v kontextu grafu včetně rozlišení instance (`instance`)
+/// pro více sourozenců se stejným jménem (např. více OBS streamů).
+#[must_use]
+pub fn endpoint_matcher_in_graph(
+    graph: &AudioGraph,
+    node: &NodeInfo,
+    port: &PortInfo,
+) -> Option<NodeMatcher> {
+    exact_node_matcher_for_identities(
+        node.identity(),
+        graph.nodes().map(NodeInfo::identity),
+        port.port_name.as_deref(),
+    )
 }
 
 /// Ověří, zda v grafu existuje jiný živý link se stejnými matchery koncových portů
@@ -383,9 +570,16 @@ pub fn has_other_matching_link(
         let Some(res) = graph.resolve_link(l.id) else {
             return false;
         };
-        matcher_matches_endpoint(src_matcher, res.output_node, res.output_port)
-            && matcher_matches_endpoint(dst_matcher, res.input_node, res.input_port)
+        matcher_matches_endpoint_in_graph(src_matcher, res.output_node, res.output_port, graph)
+            && matcher_matches_endpoint_in_graph(dst_matcher, res.input_node, res.input_port, graph)
     })
+}
+
+fn format_rule_endpoint_label(node: &NodeInfo, matcher: &NodeMatcher) -> String {
+    match matcher.instance {
+        Some(idx) => format!("{} (#{})", node.display_label(), idx + 1),
+        None => node.display_label(),
+    }
 }
 
 /// Promítne ruční rozpojení drátu v Patchbayi do konfigurace (`rules.toml`):
@@ -399,9 +593,55 @@ pub fn record_manual_disconnect(
     in_port: &PortInfo,
     add_deny_rule: bool,
 ) -> DisconnectPersistResult {
+    record_manual_disconnect_opt_graph(
+        cfg,
+        None,
+        out_node,
+        out_port,
+        in_node,
+        in_port,
+        add_deny_rule,
+    )
+}
+
+pub fn record_manual_disconnect_in_graph(
+    cfg: &mut Config,
+    graph: &AudioGraph,
+    out_node: &NodeInfo,
+    out_port: &PortInfo,
+    in_node: &NodeInfo,
+    in_port: &PortInfo,
+    add_deny_rule: bool,
+) -> DisconnectPersistResult {
+    record_manual_disconnect_opt_graph(
+        cfg,
+        Some(graph),
+        out_node,
+        out_port,
+        in_node,
+        in_port,
+        add_deny_rule,
+    )
+}
+
+fn record_manual_disconnect_opt_graph(
+    cfg: &mut Config,
+    graph: Option<&AudioGraph>,
+    out_node: &NodeInfo,
+    out_port: &PortInfo,
+    in_node: &NodeInfo,
+    in_port: &PortInfo,
+    add_deny_rule: bool,
+) -> DisconnectPersistResult {
     let (Some(src_matcher), Some(dst_matcher)) = (
-        endpoint_matcher(out_node, out_port),
-        endpoint_matcher(in_node, in_port),
+        graph.map_or_else(
+            || endpoint_matcher(out_node, out_port),
+            |g| endpoint_matcher_in_graph(g, out_node, out_port),
+        ),
+        graph.map_or_else(
+            || endpoint_matcher(in_node, in_port),
+            |g| endpoint_matcher_in_graph(g, in_node, in_port),
+        ),
     ) else {
         return DisconnectPersistResult::NoChange;
     };
@@ -411,8 +651,8 @@ pub fn record_manual_disconnect(
     while i < cfg.route.len() {
         let r = &mut cfg.route[i];
         let matches = r.enabled
-            && matcher_matches_endpoint(&r.source, Some(out_node), Some(out_port))
-            && matcher_matches_endpoint(&r.target, Some(in_node), Some(in_port));
+            && matcher_matches_endpoint_opt_graph(&r.source, Some(out_node), Some(out_port), graph)
+            && matcher_matches_endpoint_opt_graph(&r.target, Some(in_node), Some(in_port), graph);
         if matches {
             changed = true;
             if r.name.starts_with("Spojeno:")
@@ -436,8 +676,13 @@ pub fn record_manual_disconnect(
 
     let already_denied = cfg.deny.iter().any(|rule| {
         rule.enabled
-            && matcher_matches_endpoint(&rule.source, Some(out_node), Some(out_port))
-            && matcher_matches_endpoint(&rule.target, Some(in_node), Some(in_port))
+            && matcher_matches_endpoint_opt_graph(
+                &rule.source,
+                Some(out_node),
+                Some(out_port),
+                graph,
+            )
+            && matcher_matches_endpoint_opt_graph(&rule.target, Some(in_node), Some(in_port), graph)
     });
     if already_denied {
         return if changed {
@@ -461,8 +706,8 @@ pub fn record_manual_disconnect(
     cfg.deny.push(DenyRule {
         name: format!(
             "Odpojeno: {} ({src_port_lbl}) -> {} ({dst_port_lbl})",
-            out_node.display_label(),
-            in_node.display_label()
+            format_rule_endpoint_label(out_node, &src_matcher),
+            format_rule_endpoint_label(in_node, &dst_matcher)
         ),
         enabled: true,
         source: src_matcher,
@@ -481,9 +726,37 @@ pub fn record_manual_connect(
     in_node: &NodeInfo,
     in_port: &PortInfo,
 ) -> bool {
+    record_manual_connect_opt_graph(cfg, None, out_node, out_port, in_node, in_port)
+}
+
+pub fn record_manual_connect_in_graph(
+    cfg: &mut Config,
+    graph: &AudioGraph,
+    out_node: &NodeInfo,
+    out_port: &PortInfo,
+    in_node: &NodeInfo,
+    in_port: &PortInfo,
+) -> bool {
+    record_manual_connect_opt_graph(cfg, Some(graph), out_node, out_port, in_node, in_port)
+}
+
+fn record_manual_connect_opt_graph(
+    cfg: &mut Config,
+    graph: Option<&AudioGraph>,
+    out_node: &NodeInfo,
+    out_port: &PortInfo,
+    in_node: &NodeInfo,
+    in_port: &PortInfo,
+) -> bool {
     let (Some(src_matcher), Some(dst_matcher)) = (
-        endpoint_matcher(out_node, out_port),
-        endpoint_matcher(in_node, in_port),
+        graph.map_or_else(
+            || endpoint_matcher(out_node, out_port),
+            |g| endpoint_matcher_in_graph(g, out_node, out_port),
+        ),
+        graph.map_or_else(
+            || endpoint_matcher(in_node, in_port),
+            |g| endpoint_matcher_in_graph(g, in_node, in_port),
+        ),
     ) else {
         return false;
     };
@@ -493,8 +766,18 @@ pub fn record_manual_connect(
     while i < cfg.deny.len() {
         let rule = &mut cfg.deny[i];
         let matches = rule.enabled
-            && matcher_matches_endpoint(&rule.source, Some(out_node), Some(out_port))
-            && matcher_matches_endpoint(&rule.target, Some(in_node), Some(in_port));
+            && matcher_matches_endpoint_opt_graph(
+                &rule.source,
+                Some(out_node),
+                Some(out_port),
+                graph,
+            )
+            && matcher_matches_endpoint_opt_graph(
+                &rule.target,
+                Some(in_node),
+                Some(in_port),
+                graph,
+            );
         if matches {
             changed = true;
             if rule.name.starts_with("Odpojeno:")
@@ -511,8 +794,18 @@ pub fn record_manual_connect(
     for rule in &mut cfg.route {
         if rule.enabled
             && rule.exclusive
-            && matcher_matches_endpoint(&rule.source, Some(out_node), Some(out_port))
-            && !matcher_matches_endpoint(&rule.target, Some(in_node), Some(in_port))
+            && matcher_matches_endpoint_opt_graph(
+                &rule.source,
+                Some(out_node),
+                Some(out_port),
+                graph,
+            )
+            && !matcher_matches_endpoint_opt_graph(
+                &rule.target,
+                Some(in_node),
+                Some(in_port),
+                graph,
+            )
         {
             rule.exclusive = false;
             changed = true;
@@ -521,8 +814,13 @@ pub fn record_manual_connect(
 
     let already_routed = cfg.route.iter().any(|rule| {
         rule.enabled
-            && matcher_matches_endpoint(&rule.source, Some(out_node), Some(out_port))
-            && matcher_matches_endpoint(&rule.target, Some(in_node), Some(in_port))
+            && matcher_matches_endpoint_opt_graph(
+                &rule.source,
+                Some(out_node),
+                Some(out_port),
+                graph,
+            )
+            && matcher_matches_endpoint_opt_graph(&rule.target, Some(in_node), Some(in_port), graph)
     });
     if already_routed {
         return changed;
@@ -543,8 +841,8 @@ pub fn record_manual_connect(
     cfg.route.push(RouteRule {
         name: format!(
             "Spojeno: {} ({src_port_lbl}) -> {} ({dst_port_lbl})",
-            out_node.display_label(),
-            in_node.display_label()
+            format_rule_endpoint_label(out_node, &src_matcher),
+            format_rule_endpoint_label(in_node, &dst_matcher)
         ),
         enabled: true,
         exclusive: false,
@@ -561,8 +859,17 @@ fn has_matching_link_or_in_flight(
 ) -> bool {
     let live_match = graph.links().any(|link| {
         graph.resolve_link(link.id).is_some_and(|resolved| {
-            matcher_matches_endpoint(&rule.source, resolved.output_node, resolved.output_port)
-                && matcher_matches_endpoint(&rule.target, resolved.input_node, resolved.input_port)
+            matcher_matches_endpoint_in_graph(
+                &rule.source,
+                resolved.output_node,
+                resolved.output_port,
+                graph,
+            ) && matcher_matches_endpoint_in_graph(
+                &rule.target,
+                resolved.input_node,
+                resolved.input_port,
+                graph,
+            )
         })
     });
     if live_match {
@@ -578,8 +885,8 @@ fn has_matching_link_or_in_flight(
         };
         let out_node = graph.node(out_port.node_id);
         let in_node = graph.node(in_port.node_id);
-        matcher_matches_endpoint(&rule.source, out_node, Some(out_port))
-            && matcher_matches_endpoint(&rule.target, in_node, Some(in_port))
+        matcher_matches_endpoint_in_graph(&rule.source, out_node, Some(out_port), graph)
+            && matcher_matches_endpoint_in_graph(&rule.target, in_node, Some(in_port), graph)
     })
 }
 
@@ -603,7 +910,7 @@ fn is_link_on_rule_target(
 ) -> bool {
     let target_node = graph.node(link.input_node_id);
     let target_port = graph.port(link.input_port_id);
-    matcher_matches_endpoint(target_matcher, target_node, target_port)
+    matcher_matches_endpoint_in_graph(target_matcher, target_node, target_port, graph)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -694,14 +1001,54 @@ fn pair_ports<'a>(
         .collect()
 }
 
+fn matcher_matches_node_fields(matcher: &NodeMatcher, node: NodeIdentityRef<'_>) -> bool {
+    matches_opt(&matcher.node_name, node.node_name)
+        && matches_opt(&matcher.node_description, node.node_description)
+        && matches_opt(&matcher.application_name, node.application_name)
+        && matches_opt(&matcher.media_name, node.media_name)
+        && matches_opt(&matcher.media_class, node.media_class)
+}
+
+#[must_use]
+pub fn matcher_matches_identity_list<'a>(
+    matcher: &NodeMatcher,
+    target: NodeIdentityRef<'a>,
+    all_nodes: impl Iterator<Item = NodeIdentityRef<'a>>,
+) -> bool {
+    if matcher.is_empty() || !matcher_matches_node_fields(matcher, target) {
+        return false;
+    }
+    let Some(expected_idx) = matcher.instance else {
+        return true;
+    };
+    let mut matching_ids: Vec<u32> = all_nodes
+        .filter(|cand| matcher_matches_node_fields(matcher, *cand))
+        .map(|cand| cand.id)
+        .collect();
+    matching_ids.sort_unstable();
+    matching_ids.dedup();
+    matching_ids.get(expected_idx).copied() == Some(target.id)
+}
+
 #[must_use]
 pub fn matcher_matches_node(matcher: &NodeMatcher, node: &NodeInfo) -> bool {
     if matcher.is_empty() {
         return false;
     }
-    matches_opt(&matcher.node_name, node.node_name.as_deref())
-        && matches_opt(&matcher.application_name, node.application_name.as_deref())
-        && matches_opt(&matcher.media_class, node.media_class.as_deref())
+    matcher_matches_node_fields(matcher, node.identity())
+}
+
+#[must_use]
+pub fn matcher_matches_node_in_graph(
+    matcher: &NodeMatcher,
+    node: &NodeInfo,
+    graph: &AudioGraph,
+) -> bool {
+    matcher_matches_identity_list(
+        matcher,
+        node.identity(),
+        graph.nodes().map(NodeInfo::identity),
+    )
 }
 
 #[must_use]
@@ -710,22 +1057,45 @@ pub fn matcher_matches_endpoint(
     node: Option<&NodeInfo>,
     port: Option<&PortInfo>,
 ) -> bool {
+    matcher_matches_endpoint_opt_graph(matcher, node, port, None)
+}
+
+#[must_use]
+pub fn matcher_matches_endpoint_in_graph(
+    matcher: &NodeMatcher,
+    node: Option<&NodeInfo>,
+    port: Option<&PortInfo>,
+    graph: &AudioGraph,
+) -> bool {
+    matcher_matches_endpoint_opt_graph(matcher, node, port, Some(graph))
+}
+
+fn matcher_matches_endpoint_opt_graph(
+    matcher: &NodeMatcher,
+    node: Option<&NodeInfo>,
+    port: Option<&PortInfo>,
+    graph: Option<&AudioGraph>,
+) -> bool {
     if matcher.is_empty() {
         return false;
     }
 
     let needs_node = matcher.node_name.is_some()
+        || matcher.node_description.is_some()
         || matcher.application_name.is_some()
-        || matcher.media_class.is_some();
+        || matcher.media_name.is_some()
+        || matcher.media_class.is_some()
+        || matcher.instance.is_some();
 
     if needs_node {
         let Some(node) = node else {
             return false;
         };
-        if !matches_opt(&matcher.node_name, node.node_name.as_deref())
-            || !matches_opt(&matcher.application_name, node.application_name.as_deref())
-            || !matches_opt(&matcher.media_class, node.media_class.as_deref())
-        {
+        let node_ok = match graph {
+            Some(g) => matcher_matches_node_in_graph(matcher, node, g),
+            None => matcher_matches_node(matcher, node),
+        };
+        if !node_ok {
             return false;
         }
     }
@@ -798,6 +1168,7 @@ mod tests {
             node_description: None,
             application_name: Some("Firefox".into()),
             media_class: Some("Stream/Output/Audio".into()),
+            media_name: None,
             node_latency: None,
             node_rate: None,
         });
@@ -822,6 +1193,7 @@ mod tests {
             node_description: Some("Crimp Mix".into()),
             application_name: None,
             media_class: Some("Audio/Sink".into()),
+            media_name: None,
             node_latency: None,
             node_rate: None,
         });
@@ -846,6 +1218,7 @@ mod tests {
             node_description: None,
             application_name: None,
             media_class: Some("Audio/Sink".into()),
+            media_name: None,
             node_latency: None,
             node_rate: None,
         });
@@ -943,6 +1316,7 @@ mod tests {
             node_description: None,
             application_name: Some("REAPER".into()),
             media_class: Some("Stream/Output/Audio".into()),
+            media_name: None,
             node_latency: None,
             node_rate: None,
         });
@@ -1002,6 +1376,7 @@ mod tests {
             node_description: None,
             application_name: None,
             media_class: Some("Stream/Output/Audio".into()),
+            media_name: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1030,6 +1405,7 @@ mod tests {
             node_description: None,
             application_name: Some("OBS".into()),
             media_class: Some("Stream/Output/Audio".into()),
+            media_name: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1046,6 +1422,7 @@ mod tests {
             node_description: None,
             application_name: None,
             media_class: Some("Audio/Sink".into()),
+            media_name: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1108,6 +1485,7 @@ mod tests {
             node_description: None,
             application_name: None,
             media_class: Some("Audio/Source".into()),
+            media_name: None,
             node_latency: None,
             node_rate: None,
         });
@@ -1126,6 +1504,7 @@ mod tests {
                 node_description: None,
                 application_name: Some("cs2".into()),
                 media_class: Some("Stream/Input/Audio".into()),
+                media_name: None,
                 node_latency: None,
                 node_rate: None,
             });
@@ -1169,6 +1548,7 @@ mod tests {
             node_description: None,
             application_name: Some("vesktop".into()),
             media_class: Some("Stream/Output/Audio".into()),
+            media_name: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1188,6 +1568,7 @@ mod tests {
             node_description: None,
             application_name: Some("OBS".into()),
             media_class: Some("Stream/Input/Audio".into()),
+            media_name: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1204,6 +1585,7 @@ mod tests {
             node_description: None,
             application_name: Some("OBS".into()),
             media_class: Some("Stream/Input/Audio".into()),
+            media_name: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1250,6 +1632,7 @@ mod tests {
             node_description: None,
             application_name: Some("java".into()),
             media_class: Some("Stream/Output/Audio".into()),
+            media_name: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1266,6 +1649,7 @@ mod tests {
             node_description: None,
             application_name: None,
             media_class: Some("Audio/Sink".into()),
+            media_name: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1282,6 +1666,7 @@ mod tests {
             node_description: None,
             application_name: Some("OBS".into()),
             media_class: Some("Stream/Input/Audio".into()),
+            media_name: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1369,5 +1754,279 @@ mod tests {
         assert!(!cfg.route[0].exclusive);
         let after_engine = RuleEngine::new(cfg);
         assert!(after_engine.plan_routes(&graph).is_empty());
+    }
+
+    #[test]
+    fn per_instance_alias_routes_and_deny_persist_across_restart_for_identical_obs_streams() {
+        let mut graph_boot1 = AudioGraph::new();
+        let make_obs_rec = |id: u32, port_id: u32| {
+            (
+                NodeInfo {
+                    id,
+                    node_name: Some("OBS".into()),
+                    node_description: None,
+                    application_name: Some("OBS".into()),
+                    media_name: None,
+                    media_class: Some("Stream/Input/Audio".into()),
+                    node_latency: None,
+                    node_rate: None,
+                },
+                PortInfo {
+                    id: port_id,
+                    node_id: id,
+                    port_name: Some("input_FL".into()),
+                    direction: PortDirection::Input,
+                    channel: Some("FL".into()),
+                },
+            )
+        };
+        let make_obs_mon = |id: u32, port_id: u32| {
+            (
+                NodeInfo {
+                    id,
+                    node_name: Some("OBS-Monitor".into()),
+                    node_description: None,
+                    application_name: Some("OBS".into()),
+                    media_name: None,
+                    media_class: Some("Stream/Output/Audio".into()),
+                    node_latency: None,
+                    node_rate: None,
+                },
+                PortInfo {
+                    id: port_id,
+                    node_id: id,
+                    port_name: Some("output_FL".into()),
+                    direction: PortDirection::Output,
+                    channel: Some("FL".into()),
+                },
+            )
+        };
+        let java_node = NodeInfo {
+            id: 80,
+            node_name: Some("java".into()),
+            node_description: None,
+            application_name: Some("java".into()),
+            media_name: None,
+            media_class: Some("Stream/Output/Audio".into()),
+            node_latency: None,
+            node_rate: None,
+        };
+        let java_port = PortInfo {
+            id: 801,
+            node_id: 80,
+            port_name: Some("output_FL".into()),
+            direction: PortDirection::Output,
+            channel: Some("FL".into()),
+        };
+        let speakers_node = NodeInfo {
+            id: 53,
+            node_name: Some("alsa_output.pci".into()),
+            node_description: None,
+            application_name: None,
+            media_name: None,
+            media_class: Some("Audio/Sink".into()),
+            node_latency: None,
+            node_rate: None,
+        };
+        let speakers_port = PortInfo {
+            id: 531,
+            node_id: 53,
+            port_name: Some("playback_FL".into()),
+            direction: PortDirection::Input,
+            channel: Some("FL".into()),
+        };
+
+        let (obs_rec_0, obs_rec_0_p) = make_obs_rec(72, 721);
+        let (obs_rec_1, obs_rec_1_p) = make_obs_rec(89, 891);
+        let (obs_mon_0, obs_mon_0_p) = make_obs_mon(113, 1131);
+        let (obs_mon_1, _obs_mon_1_p) = make_obs_mon(121, 1211);
+
+        graph_boot1.upsert_node(java_node.clone());
+        graph_boot1.upsert_port(java_port.clone());
+        graph_boot1.upsert_node(speakers_node.clone());
+        graph_boot1.upsert_port(speakers_port.clone());
+        graph_boot1.upsert_node(obs_rec_0.clone());
+        graph_boot1.upsert_port(obs_rec_0_p.clone());
+        graph_boot1.upsert_node(obs_rec_1.clone());
+        graph_boot1.upsert_port(obs_rec_1_p.clone());
+        graph_boot1.upsert_node(obs_mon_0.clone());
+        graph_boot1.upsert_port(obs_mon_0_p.clone());
+        graph_boot1.upsert_node(obs_mon_1.clone());
+
+        // Prejmenovani jen druheho OBS Recording Streamu (#89 -> instance 1) a prvniho Monitoru (#113 -> instance 0)
+        let rec_1_matcher = exact_node_matcher_for_identities(
+            obs_rec_1.identity(),
+            graph_boot1.nodes().map(NodeInfo::identity),
+            None,
+        )
+        .expect("matcher");
+        assert_eq!(rec_1_matcher.instance, Some(1));
+
+        let mon_0_matcher = exact_node_matcher_for_identities(
+            obs_mon_0.identity(),
+            graph_boot1.nodes().map(NodeInfo::identity),
+            None,
+        )
+        .expect("matcher");
+        assert_eq!(mon_0_matcher.instance, Some(0));
+
+        let mut cfg = Config {
+            alias: vec![
+                crate::config::AliasRule {
+                    matcher: rec_1_matcher,
+                    display_name: "OBS Hra".into(),
+                },
+                crate::config::AliasRule {
+                    matcher: mon_0_matcher,
+                    display_name: "OBS Monitor Alerts".into(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Pripojeni java -> jen druhy OBS (#89), a odpojeni jen prvniho OBS-Monitoru (#113) -> Repro
+        assert!(record_manual_connect_in_graph(
+            &mut cfg,
+            &graph_boot1,
+            &java_node,
+            &java_port,
+            &obs_rec_1,
+            &obs_rec_1_p,
+        ));
+        assert_eq!(
+            record_manual_disconnect_in_graph(
+                &mut cfg,
+                &graph_boot1,
+                &obs_mon_0,
+                &obs_mon_0_p,
+                &speakers_node,
+                &speakers_port,
+                true,
+            ),
+            DisconnectPersistResult::SavedDenyRule
+        );
+
+        let engine_b1 = RuleEngine::new(cfg.clone());
+        assert_eq!(
+            engine_b1.resolve_alias_in_graph(&obs_rec_0, &graph_boot1),
+            None
+        );
+        assert_eq!(
+            engine_b1
+                .resolve_alias_in_graph(&obs_rec_1, &graph_boot1)
+                .as_deref(),
+            Some("OBS Hra")
+        );
+        assert_eq!(
+            engine_b1
+                .resolve_alias_in_graph(&obs_mon_0, &graph_boot1)
+                .as_deref(),
+            Some("OBS Monitor Alerts")
+        );
+        assert_eq!(
+            engine_b1.resolve_alias_in_graph(&obs_mon_1, &graph_boot1),
+            None
+        );
+
+        // Simulace restartu PC/OBS: vsechna PipeWire ID jsou uplne jina!
+        let mut graph_boot2 = AudioGraph::new();
+        let java_b2 = NodeInfo {
+            id: 300,
+            ..java_node
+        };
+        let java_p_b2 = PortInfo {
+            id: 3001,
+            node_id: 300,
+            ..java_port
+        };
+        let spk_b2 = NodeInfo {
+            id: 210,
+            ..speakers_node
+        };
+        let spk_p_b2 = PortInfo {
+            id: 2101,
+            node_id: 210,
+            ..speakers_port
+        };
+        let (obs_r0_b2, _obs_r0_p_b2) = make_obs_rec(401, 4011);
+        let (obs_r1_b2, obs_r1_p_b2) = make_obs_rec(455, 4551);
+        let (obs_m0_b2, obs_m0_p_b2) = make_obs_mon(510, 5101);
+        let (obs_m1_b2, obs_m1_p_b2) = make_obs_mon(590, 5901);
+
+        graph_boot2.upsert_node(java_b2);
+        graph_boot2.upsert_port(java_p_b2.clone());
+        graph_boot2.upsert_node(spk_b2.clone());
+        graph_boot2.upsert_port(spk_p_b2.clone());
+        graph_boot2.upsert_node(obs_r0_b2.clone());
+        graph_boot2.upsert_port(_obs_r0_p_b2);
+        graph_boot2.upsert_node(obs_r1_b2.clone());
+        graph_boot2.upsert_port(obs_r1_p_b2.clone());
+        graph_boot2.upsert_node(obs_m0_b2.clone());
+        graph_boot2.upsert_port(obs_m0_p_b2.clone());
+        graph_boot2.upsert_node(obs_m1_b2.clone());
+        graph_boot2.upsert_port(obs_m1_p_b2.clone());
+
+        let tmp = std::env::temp_dir().join(format!("crimp-inst-{}.toml", std::process::id()));
+        crate::config::save_config(&tmp, &cfg).expect("save_config");
+        let reloaded = crate::config::load_existing(&tmp).expect("load_existing");
+        let _ = std::fs::remove_file(&tmp);
+
+        let engine_b2 = RuleEngine::new(reloaded);
+        assert_eq!(
+            engine_b2.resolve_alias_in_graph(&obs_r0_b2, &graph_boot2),
+            None
+        );
+        assert_eq!(
+            engine_b2
+                .resolve_alias_in_graph(&obs_r1_b2, &graph_boot2)
+                .as_deref(),
+            Some("OBS Hra")
+        );
+        assert_eq!(
+            engine_b2
+                .resolve_alias_in_graph(&obs_m0_b2, &graph_boot2)
+                .as_deref(),
+            Some("OBS Monitor Alerts")
+        );
+        assert_eq!(
+            engine_b2.resolve_alias_in_graph(&obs_m1_b2, &graph_boot2),
+            None
+        );
+
+        // Route po restartu miri PRESNE na druhy OBS (#455), ne na prvni (#401)!
+        let actions = engine_b2.plan_routes(&graph_boot2);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            &actions[0],
+            RouteAction::CreateLink {
+                output_node_id: 300,
+                input_node_id: 455,
+                ..
+            }
+        ));
+
+        // Deny po restartu blokuje JEN prvni OBS-Monitor (#510 -> #210), druhy (#590 -> #210) zustava povolen!
+        assert!(
+            engine_b2
+                .find_deny_for_endpoints_in_graph(
+                    &graph_boot2,
+                    Some(&obs_m0_b2),
+                    Some(&obs_m0_p_b2),
+                    Some(&spk_b2),
+                    Some(&spk_p_b2),
+                )
+                .is_some()
+        );
+        assert!(
+            engine_b2
+                .find_deny_for_endpoints_in_graph(
+                    &graph_boot2,
+                    Some(&obs_m1_b2),
+                    Some(&obs_m1_p_b2),
+                    Some(&spk_b2),
+                    Some(&spk_p_b2),
+                )
+                .is_none()
+        );
     }
 }

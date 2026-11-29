@@ -28,6 +28,8 @@ pub struct NodeInfo {
     pub node_name: Option<String>,
     pub node_description: Option<String>,
     pub application_name: Option<String>,
+    #[serde(default)]
+    pub media_name: Option<String>,
     pub media_class: Option<String>,
     #[serde(default)]
     pub node_latency: Option<String>,
@@ -35,7 +37,51 @@ pub struct NodeInfo {
     pub node_rate: Option<String>,
 }
 
+/// Lehký pohled na identifikační vlastnosti uzlu (`NodeInfo` i `NodeSnapshot`)
+/// pro jednotné rozlišení více sourozenců se stejným jménem (např. několik OBS streamů).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeIdentityRef<'a> {
+    pub id: u32,
+    pub node_name: Option<&'a str>,
+    pub node_description: Option<&'a str>,
+    pub application_name: Option<&'a str>,
+    pub media_name: Option<&'a str>,
+    pub media_class: Option<&'a str>,
+}
+
+impl NodeIdentityRef<'_> {
+    #[must_use]
+    pub fn same_base_identity(&self, other: &Self) -> bool {
+        clean_opt(self.node_name) == clean_opt(other.node_name)
+            && clean_opt(self.node_description) == clean_opt(other.node_description)
+            && clean_opt(self.application_name) == clean_opt(other.application_name)
+            && clean_opt(self.media_name) == clean_opt(other.media_name)
+            && clean_opt(self.media_class) == clean_opt(other.media_class)
+    }
+
+    #[must_use]
+    pub fn is_stream(&self) -> bool {
+        self.media_class.is_some_and(|c| c.starts_with("Stream/"))
+    }
+}
+
+fn clean_opt(val: Option<&str>) -> Option<&str> {
+    val.map(str::trim).filter(|s| !s.is_empty())
+}
+
 impl NodeInfo {
+    #[must_use]
+    pub fn identity(&self) -> NodeIdentityRef<'_> {
+        NodeIdentityRef {
+            id: self.id,
+            node_name: self.node_name.as_deref(),
+            node_description: self.node_description.as_deref(),
+            application_name: self.application_name.as_deref(),
+            media_name: self.media_name.as_deref(),
+            media_class: self.media_class.as_deref(),
+        }
+    }
+
     #[must_use]
     pub fn display_label(&self) -> String {
         if let Some(app) = &self.application_name {
@@ -180,6 +226,8 @@ pub struct NodeSnapshot {
     pub node_name: Option<String>,
     pub node_description: Option<String>,
     pub application_name: Option<String>,
+    #[serde(default)]
+    pub media_name: Option<String>,
     pub media_class: Option<String>,
     pub node_latency: Option<String>,
     pub node_rate: Option<String>,
@@ -188,6 +236,20 @@ pub struct NodeSnapshot {
     pub has_custom_alias: bool,
     pub output_ports: Vec<PortInfo>,
     pub input_ports: Vec<PortInfo>,
+}
+
+impl NodeSnapshot {
+    #[must_use]
+    pub fn identity(&self) -> NodeIdentityRef<'_> {
+        NodeIdentityRef {
+            id: self.id,
+            node_name: self.node_name.as_deref(),
+            node_description: self.node_description.as_deref(),
+            application_name: self.application_name.as_deref(),
+            media_name: self.media_name.as_deref(),
+            media_class: self.media_class.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -381,6 +443,7 @@ impl AudioGraph {
                     node_name: node.node_name.clone(),
                     node_description: node.node_description.clone(),
                     application_name: node.application_name.clone(),
+                    media_name: node.media_name.clone(),
                     media_class: node.media_class.clone(),
                     node_latency: node.node_latency.clone(),
                     node_rate: node.node_rate.clone(),
@@ -434,6 +497,7 @@ mod tests {
             node_name: Some("src".into()),
             node_description: None,
             application_name: Some("App".into()),
+            media_name: None,
             media_class: Some("Stream/Output/Audio".into()),
             node_latency: Some("128/48000".into()),
             node_rate: Some("1/48000".into()),
@@ -450,6 +514,7 @@ mod tests {
             node_name: Some("sink".into()),
             node_description: None,
             application_name: None,
+            media_name: None,
             media_class: Some("Audio/Sink".into()),
             node_latency: None,
             node_rate: None,
