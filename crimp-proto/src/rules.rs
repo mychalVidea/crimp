@@ -78,6 +78,26 @@ impl RuleEngine {
         self.find_matching_deny(output_node, output_port, input_node, input_port)
     }
 
+    /// Vrátí zapnuté exkluzivní `[[route]]` pravidlo ze stejného zdroje, které míří jinam než na cíl
+    /// a po vytvoření by tak ihned zničilo neperzistentní ruční spojení.
+    #[must_use]
+    pub fn find_conflicting_exclusive_route(
+        &self,
+        output_node: Option<&NodeInfo>,
+        output_port: Option<&PortInfo>,
+        input_node: Option<&NodeInfo>,
+        input_port: Option<&PortInfo>,
+    ) -> Option<&RouteRule> {
+        self.config
+            .route
+            .iter()
+            .filter(|rule| rule.enabled && rule.exclusive)
+            .find(|rule| {
+                matcher_matches_endpoint(&rule.source, output_node, output_port)
+                    && !matcher_matches_endpoint(&rule.target, input_node, input_port)
+            })
+    }
+
     /// Vrátí název zapnutého `[[route]]` pravidla, které odpovídá existujícímu linku.
     #[must_use]
     pub fn matching_route_for_link(&self, link: &ResolvedLink<'_>) -> Option<String> {
@@ -241,7 +261,25 @@ impl RuleEngine {
                     if !out_port_ids.contains(&existing.output_port_id) {
                         continue;
                     }
+                    let protected_by_other_route =
+                        graph.resolve_link(existing.id).is_some_and(|res| {
+                            self.config.route.iter().any(|other| {
+                                other.enabled
+                                    && !std::ptr::eq(other, rule)
+                                    && matcher_matches_endpoint(
+                                        &other.source,
+                                        res.output_node,
+                                        res.output_port,
+                                    )
+                                    && matcher_matches_endpoint(
+                                        &other.target,
+                                        res.input_node,
+                                        res.input_port,
+                                    )
+                            })
+                        });
                     if !is_link_on_rule_target(existing, graph, &rule.target)
+                        && !protected_by_other_route
                         && planned_destroys.insert(existing.id)
                     {
                         actions.push(RouteAction::DestroyCompetingLink {
@@ -468,6 +506,17 @@ pub fn record_manual_connect(
             rule.enabled = false;
         }
         i += 1;
+    }
+
+    for rule in &mut cfg.route {
+        if rule.enabled
+            && rule.exclusive
+            && matcher_matches_endpoint(&rule.source, Some(out_node), Some(out_port))
+            && !matcher_matches_endpoint(&rule.target, Some(in_node), Some(in_port))
+        {
+            rule.exclusive = false;
+            changed = true;
+        }
     }
 
     let already_routed = cfg.route.iter().any(|rule| {
@@ -1190,5 +1239,135 @@ mod tests {
         // I po restartu (bez existujiciho linku) se pripoji nanejvys jeden par, ne vsechny sibling streamy.
         let fresh_actions = engine.plan_routes(&graph);
         assert_eq!(fresh_actions.len(), 1);
+    }
+
+    #[test]
+    fn manual_connect_downgrades_conflicting_exclusive_route_and_protects_tee_link() {
+        let mut graph = AudioGraph::new();
+        let src = NodeInfo {
+            id: 84,
+            node_name: Some("java".into()),
+            node_description: None,
+            application_name: Some("java".into()),
+            media_class: Some("Stream/Output/Audio".into()),
+            node_latency: None,
+            node_rate: None,
+        };
+        let src_fl = PortInfo {
+            id: 841,
+            node_id: 84,
+            port_name: Some("output_FL".into()),
+            direction: PortDirection::Output,
+            channel: Some("FL".into()),
+        };
+        let speakers = NodeInfo {
+            id: 53,
+            node_name: Some("alsa_output.pci".into()),
+            node_description: None,
+            application_name: None,
+            media_class: Some("Audio/Sink".into()),
+            node_latency: None,
+            node_rate: None,
+        };
+        let speakers_fl = PortInfo {
+            id: 531,
+            node_id: 53,
+            port_name: Some("playback_FL".into()),
+            direction: PortDirection::Input,
+            channel: Some("FL".into()),
+        };
+        let obs = NodeInfo {
+            id: 101,
+            node_name: Some("OBS".into()),
+            node_description: None,
+            application_name: Some("OBS".into()),
+            media_class: Some("Stream/Input/Audio".into()),
+            node_latency: None,
+            node_rate: None,
+        };
+        let obs_fl = PortInfo {
+            id: 1011,
+            node_id: 101,
+            port_name: Some("input_FL".into()),
+            direction: PortDirection::Input,
+            channel: Some("FL".into()),
+        };
+        graph.upsert_node(src.clone());
+        graph.upsert_port(src_fl.clone());
+        graph.upsert_node(speakers.clone());
+        graph.upsert_port(speakers_fl.clone());
+        graph.upsert_node(obs.clone());
+        graph.upsert_port(obs_fl.clone());
+        graph.upsert_link(LinkInfo {
+            id: 9001,
+            output_node_id: 84,
+            output_port_id: 841,
+            input_node_id: 53,
+            input_port_id: 531,
+        });
+        graph.upsert_link(LinkInfo {
+            id: 9002,
+            output_node_id: 84,
+            output_port_id: 841,
+            input_node_id: 101,
+            input_port_id: 1011,
+        });
+
+        let mut cfg = Config {
+            route: vec![RouteRule {
+                name: "Route java -> Repro".into(),
+                enabled: true,
+                exclusive: true,
+                source: NodeMatcher {
+                    application_name: Some("java".into()),
+                    ..Default::default()
+                },
+                target: NodeMatcher {
+                    node_name: Some("alsa_output.pci".into()),
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        };
+
+        // Dokud je prvni routa exclusive = true a zadna druha routa neexistuje, engine hlasi konflikt
+        let before_engine = RuleEngine::new(cfg.clone());
+        assert!(
+            before_engine
+                .find_conflicting_exclusive_route(
+                    Some(&src),
+                    Some(&src_fl),
+                    Some(&obs),
+                    Some(&obs_fl),
+                )
+                .is_some()
+        );
+
+        // Pokud jsou obe routy zapnute i s exclusive = true (napr. rucni uprava rules.toml),
+        // exkluzivni pravidlo nesmi rozbit drat povoleny jinym zapnutym pravidlem.
+        let mut two_routes_cfg = cfg.clone();
+        two_routes_cfg.route.push(RouteRule {
+            name: "OBS tee".into(),
+            enabled: true,
+            exclusive: false,
+            source: NodeMatcher {
+                application_name: Some("java".into()),
+                ..Default::default()
+            },
+            target: NodeMatcher {
+                application_name: Some("OBS".into()),
+                ..Default::default()
+            },
+        });
+        let two_routes_engine = RuleEngine::new(two_routes_cfg);
+        assert!(two_routes_engine.plan_routes(&graph).is_empty());
+
+        // Rucni pripojeni do OBS sunda exclusive = false z kolidujici routy a zachova obe linky
+        assert!(record_manual_connect(
+            &mut cfg, &src, &src_fl, &obs, &obs_fl
+        ));
+        assert!(!cfg.route[0].exclusive);
+        let after_engine = RuleEngine::new(cfg);
+        assert!(after_engine.plan_routes(&graph).is_empty());
     }
 }

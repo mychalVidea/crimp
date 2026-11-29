@@ -13,7 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default)]
 pub struct UiSnapshot {
@@ -140,12 +140,27 @@ impl CrimpClient {
                 }
 
                 let mut poll_tick: u64 = 0;
+                let mut followup_poll_at: Option<Instant> = None;
                 loop {
-                    poll_daemon(&sock_bg, &snapshot_bg, poll_tick.is_multiple_of(2));
+                    let due_followup = followup_poll_at.is_some_and(|t| Instant::now() >= t);
+                    if due_followup {
+                        followup_poll_at = None;
+                    }
+                    poll_daemon(
+                        &sock_bg,
+                        &snapshot_bg,
+                        due_followup || poll_tick.is_multiple_of(2),
+                    );
                     poll_tick = poll_tick.wrapping_add(1);
                     ctx_ipc.request_repaint();
 
-                    match msg_rx.recv_timeout(Duration::from_millis(750)) {
+                    let wait_for = followup_poll_at
+                        .map(|t| t.saturating_duration_since(Instant::now()))
+                        .map_or(Duration::from_millis(750), |d| {
+                            d.min(Duration::from_millis(750))
+                        });
+
+                    match msg_rx.recv_timeout(wait_for) {
                         Ok(ClientMsg::RefreshNow) => {
                             poll_tick = 0;
                             continue;
@@ -302,6 +317,12 @@ impl CrimpClient {
                             ctx_ipc.request_repaint();
                         }
                         Ok(ClientMsg::Command { req, feedback_tx }) => {
+                            let needs_followup = matches!(
+                                req.as_ref(),
+                                IpcRequest::CreateLink { .. }
+                                    | IpcRequest::DestroyLink { .. }
+                                    | IpcRequest::SaveConfig { .. }
+                            );
                             let res = match send_request(&sock_bg, req.as_ref()) {
                                 Ok(IpcResponse::Ok { message }) => ActionFeedback {
                                     is_error: false,
@@ -321,6 +342,9 @@ impl CrimpClient {
                                 },
                             };
                             let _ = feedback_tx.send(res);
+                            if needs_followup {
+                                followup_poll_at = Some(Instant::now() + Duration::from_millis(55));
+                            }
                             poll_daemon(&sock_bg, &snapshot_bg, false);
                             ctx_ipc.request_repaint();
                         }

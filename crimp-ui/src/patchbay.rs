@@ -727,7 +727,7 @@ impl PatchbayState {
         let mut in_pin_rects: Vec<(u32, u32, Pos2, Rect)> = Vec::new();
         let mut out_pin_rects: Vec<(u32, u32, Pos2, Rect)> = Vec::new();
         let mut mute_btn_rects: Vec<(u32, bool, Rect)> = Vec::new();
-        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+        let pointer_pos = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
         let mut dragging_any_node = false;
         let mut hovering_any_node = false;
 
@@ -921,6 +921,7 @@ impl PatchbayState {
             let max_port_chars = if has_both { 15 } else { 28 };
             let rows = in_ports.len().max(out_ports.len());
             let half_row = PORT_ROW_HEIGHT * 0.5 * self.zoom;
+            let pin_outer = (24.0 * self.zoom).max(24.0);
             let in_reach = (if has_both { 112.0 } else { 132.0 }) * self.zoom;
             let out_reach = (if has_both { 86.0 } else { 96.0 }) * self.zoom;
 
@@ -931,7 +932,7 @@ impl PatchbayState {
                     let pin_pos = Pos2::new(rect.left(), row_y);
                     port_screen_pos.insert(in_port.id, pin_pos);
                     let hit_rect = Rect::from_min_max(
-                        Pos2::new(pin_pos.x - 20.0 * self.zoom, row_y - half_row),
+                        Pos2::new(pin_pos.x - pin_outer, row_y - half_row),
                         Pos2::new(pin_pos.x + in_reach, row_y + half_row),
                     );
                     in_pin_rects.push((node.id, in_port.id, pin_pos, hit_rect));
@@ -984,7 +985,7 @@ impl PatchbayState {
                     port_screen_pos.insert(out_port.id, pin_pos);
                     let hit_rect = Rect::from_min_max(
                         Pos2::new(pin_pos.x - out_reach, row_y - half_row),
-                        Pos2::new(pin_pos.x + 22.0 * self.zoom, row_y + half_row),
+                        Pos2::new(pin_pos.x + pin_outer, row_y + half_row),
                     );
                     out_pin_rects.push((node.id, out_port.id, pin_pos, hit_rect));
 
@@ -1259,17 +1260,30 @@ impl PatchbayState {
                 DragOrigin::Output => &in_pin_rects,
                 DragOrigin::Input => &out_pin_rects,
             };
+            let snap_pad = Vec2::new(14.0, 4.0);
             let snap_target = pointer_pos.and_then(|ptr| {
                 target_pins
                     .iter()
                     .filter(|(target_node_id, _, _, hit)| {
-                        *target_node_id != drag.node_id && hit.contains(ptr)
+                        *target_node_id != drag.node_id && hit.expand2(snap_pad).contains(ptr)
                     })
                     .min_by(|(_, _, p_a, _), (_, _, p_b, _)| {
                         p_a.distance_sq(ptr).total_cmp(&p_b.distance_sq(ptr))
                     })
                     .copied()
             });
+
+            if let Some((_, _, target_pos, _)) = snap_target {
+                let target_ring_color = match drag.origin {
+                    DragOrigin::Output => theme::ACCENT_BLUE,
+                    DragOrigin::Input => theme::ECONOMY_GREEN,
+                };
+                painter.circle_stroke(
+                    target_pos,
+                    (PORT_PIN_RADIUS + 4.5) * self.zoom,
+                    Stroke::new(2.2, target_ring_color),
+                );
+            }
 
             let mut drew_stereo_preview = false;
             if stereo_active && let Some((target_node_id, _, _, _)) = snap_target {
@@ -1308,15 +1322,16 @@ impl PatchbayState {
 
             let mut finish_target: Option<(u32, u32)> = None;
             let mut cancel_drag = false;
+            let primary_released = ui.input(|i| i.pointer.primary_released());
 
             if drag.is_click_mode {
                 if !started_click_mode_this_frame {
-                    if primary_clicked {
+                    if (primary_clicked || primary_released) && snap_target.is_some() {
                         if let Some((target_node_id, target_port_id, _, _)) = snap_target {
                             finish_target = Some((target_node_id, target_port_id));
                         }
                         cancel_drag = true;
-                    } else if secondary_clicked {
+                    } else if primary_clicked || secondary_clicked {
                         cancel_drag = true;
                     }
                 }
@@ -1358,6 +1373,31 @@ impl PatchbayState {
                         &[(output_node_id, output_port_id, input_node_id, input_port_id)],
                         config,
                         client,
+                    );
+                }
+            } else if cancel_drag
+                && !secondary_clicked
+                && let Some(ptr) = pointer_pos
+            {
+                let same_node = target_pins.iter().any(|(nid, _, _, hit)| {
+                    *nid == drag.node_id && hit.expand2(snap_pad).contains(ptr)
+                });
+                let same_direction = match drag.origin {
+                    DragOrigin::Output => &out_pin_rects,
+                    DragOrigin::Input => &in_pin_rects,
+                }
+                .iter()
+                .any(|(nid, pid, _, hit)| {
+                    *pid != drag.port_id
+                        && *nid != drag.node_id
+                        && hit.expand2(snap_pad).contains(ptr)
+                });
+                if same_node {
+                    client.push_feedback(true, "Nelze propojit uzel sám se sebou.");
+                } else if same_direction {
+                    client.push_feedback(
+                        true,
+                        "Propojit lze jen zelený výstup (Output) s modrým vstupem (Input).",
                     );
                 }
             }
@@ -1745,11 +1785,62 @@ impl PatchbayState {
     }
 }
 
+fn port_channel_key(port: &PortInfo) -> Option<String> {
+    let raw = port
+        .channel
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| port.port_name.as_deref().and_then(|n| n.rsplit('_').next()))?
+        .trim()
+        .to_ascii_uppercase();
+    let canon = match raw.as_str() {
+        "FL" | "L" | "LEFT" | "AUX0" | "0" | "1" => "FL",
+        "FR" | "R" | "RIGHT" | "AUX1" | "2" => "FR",
+        "FC" | "C" | "CENTER" => "FC",
+        "LFE" | "SUB" => "LFE",
+        "RL" | "BL" => "RL",
+        "RR" | "BR" => "RR",
+        "SL" => "SL",
+        "SR" => "SR",
+        "MONO" | "M" => "MONO",
+        other => return Some(other.to_string()),
+    };
+    Some(canon.to_string())
+}
+
 fn stereo_port_pairs(src: &NodeSnapshot, dst: &NodeSnapshot) -> Vec<(u32, u32, u32, u32)> {
     let outs = sorted_ports(&src.output_ports);
     let ins = sorted_ports(&dst.input_ports);
-    let pairs = outs.len().min(ins.len());
-    (0..pairs)
+    if outs.len() == 1 && port_channel_key(outs[0]).as_deref() == Some("MONO") && ins.len() > 1 {
+        let mono_stereo: Vec<(u32, u32, u32, u32)> = ins
+            .iter()
+            .filter(|p| matches!(port_channel_key(p).as_deref(), Some("FL" | "FR")))
+            .map(|p| (src.id, outs[0].id, dst.id, p.id))
+            .collect();
+        if !mono_stereo.is_empty() {
+            return mono_stereo;
+        }
+    }
+
+    let mut pairs = Vec::new();
+    let mut used_in = HashSet::new();
+    for &out_p in &outs {
+        let Some(out_ch) = port_channel_key(out_p) else {
+            continue;
+        };
+        if let Some(&in_p) = ins.iter().find(|&&p| {
+            !used_in.contains(&p.id) && port_channel_key(p).as_deref() == Some(out_ch.as_str())
+        }) {
+            used_in.insert(in_p.id);
+            pairs.push((src.id, out_p.id, dst.id, in_p.id));
+        }
+    }
+    if !pairs.is_empty() {
+        return pairs;
+    }
+
+    let count = outs.len().min(ins.len());
+    (0..count)
         .map(|i| (src.id, outs[i].id, dst.id, ins[i].id))
         .collect()
 }

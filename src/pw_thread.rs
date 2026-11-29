@@ -847,6 +847,20 @@ impl DaemonState {
             ));
         }
 
+        if !persist
+            && let Some(rule) = self.engine.find_conflicting_exclusive_route(
+                Some(&out_node),
+                Some(&out_port),
+                Some(&in_node),
+                Some(&in_port),
+            )
+        {
+            return Err(format!(
+                "Exkluzivní pravidlo [[route]] '{}' by toto spojení ihned odpojilo — zapni 'Pamatovat odpojení' nebo vypni exclusive",
+                rule.name
+            ));
+        }
+
         let mut next_cfg = if persist {
             Some(self.engine.config().clone())
         } else {
