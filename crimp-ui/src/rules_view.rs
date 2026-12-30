@@ -4,14 +4,17 @@ use crimp_proto::config::{Config, VirtualSinkRule};
 use crimp_proto::detect::{analyze_topology, apply_suggested_rules};
 use crimp_proto::graph::{DeniedRecord, GraphSnapshot};
 use crimp_proto::ipc::IpcRequest;
+use crimp_proto::rules::{cleanup_rules_with_nodes, is_asymmetric_instance_rule};
 use crimp_proto::scenes::{SceneInfo, StarterSceneKind};
 use egui::{Grid, ScrollArea};
+use std::collections::HashSet;
 
 pub struct RulesViewState {
     new_sink_name: String,
     new_sink_desc: String,
     new_sink_stereo: bool,
     new_scene_name: String,
+    last_cleanup_note: Option<String>,
 }
 
 impl Default for RulesViewState {
@@ -21,6 +24,7 @@ impl Default for RulesViewState {
             new_sink_desc: String::new(),
             new_sink_stereo: true,
             new_scene_name: String::new(),
+            last_cleanup_note: None,
         }
     }
 }
@@ -196,6 +200,36 @@ impl RulesViewState {
                             self.new_sink_desc.clear();
                         }
                     }
+                    if let Some(cfg) = config {
+                        theme::spec_divider(ui);
+                        for (preset_name, preset_desc) in [
+                            ("crimp_stream_game", "Stream-Game"),
+                            ("crimp_stream_voice", "Stream-Voice"),
+                        ] {
+                            let exists = cfg.virtual_sink.iter().any(|s| s.name == preset_name);
+                            if ui
+                                .add_enabled(
+                                    !exists,
+                                    egui::Button::new(format!("+ {preset_desc}")),
+                                )
+                                .on_hover_text(
+                                    "Vytvoří pojmenovanou stereo sběrnici pro oddělení OBS / her / hlasu bez závislosti na pořadí spuštění",
+                                )
+                                .clicked()
+                            {
+                                let mut next = cfg.clone();
+                                next.virtual_sink.push(VirtualSinkRule {
+                                    name: preset_name.to_string(),
+                                    enabled: true,
+                                    description: Some(preset_desc.to_string()),
+                                    media_class: "Audio/Sink".into(),
+                                    channels: 2,
+                                    positions: vec!["FL".into(), "FR".into()],
+                                });
+                                client.send_command(IpcRequest::SaveConfig { config: next });
+                            }
+                        }
+                    }
                 });
             });
 
@@ -204,7 +238,46 @@ impl RulesViewState {
             // 2. Pravidla z rules.toml
             if let Some(cfg) = config {
                 theme::wide_card(ui, |ui| {
-                    theme::section_label(ui, "Aktivní Pravidla v rules.toml");
+                    ui.horizontal_wrapped(|ui| {
+                        theme::section_label(ui, "Aktivní Pravidla v rules.toml");
+                        ui.add_space(8.0);
+                        if ui
+                            .button("Vyčistit stará / duplicitní pravidla")
+                            .on_hover_text(
+                                "Odstraní přesné duplicity, vypnutá automatická pravidla (Spojeno:/Odpojeno:) a pravidla na neexistující odpojená HW zařízení.",
+                            )
+                            .clicked()
+                        {
+                            let mut next = cfg.clone();
+                            let live_names: Option<HashSet<String>> = graph.map(|g| {
+                                g.nodes
+                                    .iter()
+                                    .filter_map(|n| n.node_name.as_deref().map(str::trim))
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .collect()
+                            });
+                            let summary = cleanup_rules_with_nodes(&mut next, live_names.as_ref());
+                            if summary.total_removed() > 0 {
+                                client.send_command(IpcRequest::SaveConfig { config: next });
+                                self.last_cleanup_note = Some(format!(
+                                    "Vyčištěno: {} duplicit, {} vypnutých auto, {} starých HW pravidel.",
+                                    summary.removed_duplicate_routes + summary.removed_duplicate_denies,
+                                    summary.removed_disabled_auto_rules,
+                                    summary.removed_stale_hardware_rules
+                                ));
+                            } else {
+                                self.last_cleanup_note = Some("Pravidla jsou čistá.".to_string());
+                            }
+                        }
+                        if let Some(note) = &self.last_cleanup_note {
+                            ui.label(
+                                egui::RichText::new(note)
+                                    .size(12.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                    });
                     ui.add_space(6.0);
 
                     if cfg.virtual_sink.is_empty()
@@ -245,6 +318,17 @@ impl RulesViewState {
                                 next.deny[idx].enabled = on;
                                 edited = Some(next);
                             }
+                            if is_asymmetric_instance_rule(&rule.source, &rule.target) {
+                                ui.colored_label(theme::HARDWARE_AMBER, "asymetrické")
+                                    .on_hover_text(
+                                        "Jedna strana pravidla používá `instance = N` a druhá ne — mohou se chytat i jiné streamy téže aplikace. Doporučujeme `media_name` nebo virtuální sink.",
+                                    );
+                            } else if rule.source.instance.is_some() || rule.target.instance.is_some() {
+                                ui.colored_label(theme::HARDWARE_AMBER, "instance")
+                                    .on_hover_text(
+                                        "Pravidlo závisí na pořadí spuštění (`instance = N`). Po restartu se může prohodit; doporučujeme `media_name` nebo virtuální sink.",
+                                    );
+                            }
                             if ui.small_button("Smazat").clicked() {
                                 let mut next = cfg.clone();
                                 next.deny.remove(idx);
@@ -261,6 +345,17 @@ impl RulesViewState {
                                 let mut next = cfg.clone();
                                 next.route[idx].enabled = on;
                                 edited = Some(next);
+                            }
+                            if is_asymmetric_instance_rule(&rule.source, &rule.target) {
+                                ui.colored_label(theme::HARDWARE_AMBER, "asymetrické")
+                                    .on_hover_text(
+                                        "Jedna strana pravidla používá `instance = N` a druhá ne — mohou se chytat i jiné streamy téže aplikace. Doporučujeme `media_name` nebo virtuální sink.",
+                                    );
+                            } else if rule.source.instance.is_some() || rule.target.instance.is_some() {
+                                ui.colored_label(theme::HARDWARE_AMBER, "instance")
+                                    .on_hover_text(
+                                        "Pravidlo závisí na pořadí spuštění (`instance = N`). Po restartu se může prohodit; doporučujeme `media_name` nebo virtuální sink.",
+                                    );
                             }
                             if ui.small_button("Smazat").clicked() {
                                 let mut next = cfg.clone();

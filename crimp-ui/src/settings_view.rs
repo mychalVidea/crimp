@@ -328,6 +328,42 @@ impl SettingsViewState {
                         }
                     };
                     render_devices(ui);
+
+                    if let Some(cfg) = config {
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let mut enforce_sink = cfg.pw_settings.enforce_default_sink;
+                            if ui
+                                .checkbox(
+                                    &mut enforce_sink,
+                                    "Vynucovat výchozí výstup (přepisovat změny ze systému)",
+                                )
+                                .on_hover_text(
+                                    "Vypnuto (výchozí): respektuje přepnutí v KDE Plasma / wpctl. Zapnuto: udržuje výstup z rules.toml.",
+                                )
+                                .changed()
+                            {
+                                let mut next = cfg.clone();
+                                next.pw_settings.enforce_default_sink = enforce_sink;
+                                client.send_command(IpcRequest::SaveConfig { config: next });
+                            }
+                            let mut enforce_source = cfg.pw_settings.enforce_default_source;
+                            if ui
+                                .checkbox(
+                                    &mut enforce_source,
+                                    "Vynucovat výchozí mikrofon (přepisovat změny ze systému)",
+                                )
+                                .on_hover_text(
+                                    "Vypnuto (výchozí): respektuje přepnutí v KDE Plasma / wpctl. Zapnuto: udržuje mikrofon z rules.toml.",
+                                )
+                                .changed()
+                            {
+                                let mut next = cfg.clone();
+                                next.pw_settings.enforce_default_source = enforce_source;
+                                client.send_command(IpcRequest::SaveConfig { config: next });
+                            }
+                        });
+                    }
                 });
                 ui.add_space(12.0);
             }

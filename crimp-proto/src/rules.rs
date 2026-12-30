@@ -1,8 +1,9 @@
 use crate::config::{Config, DenyRule, NodeMatcher, RouteRule};
 use crate::graph::{
-    AudioGraph, LinkInfo, NodeIdentityRef, NodeInfo, PortDirection, PortInfo, ResolvedLink,
+    AudioGraph, GraphSnapshot, LinkInfo, NodeIdentityRef, NodeInfo, PortDirection, PortInfo,
+    ResolvedLink,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DenyAction {
@@ -506,8 +507,10 @@ pub fn node_instance_position<'a>(
     Some((idx, group.len()))
 }
 
-/// Vytvoří přesný `NodeMatcher` pro konkrétní uzel (včetně `node_description`, `media_name` a `instance`,
-/// pokud jde o stream nebo existuje více identických uzlů se stejným jménem).
+/// Vytvoří přesný `NodeMatcher` pro konkrétní uzel s využitím stabilních metadat PipeWire
+/// (`node_description`, `node_nick`, `media_name`, `process_binary`, `target_object`).
+/// `instance` se nastaví **pouze** tehdy, když v grafu existují alespoň dva uzly se zcela identickou
+/// sadou těchto vlastností (`count > 1`).
 #[must_use]
 pub fn exact_node_matcher_for_identities<'a>(
     target: NodeIdentityRef<'a>,
@@ -515,17 +518,201 @@ pub fn exact_node_matcher_for_identities<'a>(
     port_name: Option<&str>,
 ) -> Option<NodeMatcher> {
     let instance = node_instance_position(target, all_nodes)
-        .and_then(|(idx, count)| (target.is_stream() || count > 1).then_some(idx));
+        .and_then(|(idx, count)| (count > 1).then_some(idx));
     let matcher = NodeMatcher {
         node_name: non_empty_owned(target.node_name),
         node_description: non_empty_owned(target.node_description),
+        node_nick: non_empty_owned(target.node_nick),
         application_name: non_empty_owned(target.application_name),
         media_name: non_empty_owned(target.media_name),
+        process_binary: non_empty_owned(target.process_binary),
+        target_object: non_empty_owned(target.target_object),
         media_class: non_empty_owned(target.media_class),
         port_name: non_empty_owned(port_name),
         instance,
     };
     (!matcher.is_empty()).then_some(matcher)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RulesCleanupSummary {
+    pub removed_duplicate_routes: usize,
+    pub removed_duplicate_denies: usize,
+    pub removed_disabled_auto_rules: usize,
+    pub removed_stale_hardware_rules: usize,
+}
+
+impl RulesCleanupSummary {
+    #[must_use]
+    pub fn total_removed(&self) -> usize {
+        self.removed_duplicate_routes
+            + self.removed_duplicate_denies
+            + self.removed_disabled_auto_rules
+            + self.removed_stale_hardware_rules
+    }
+}
+
+fn is_concrete_hardware_node_name(name: Option<&str>) -> bool {
+    let Some(name) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if name.contains('*') || name.contains('?') {
+        return false;
+    }
+    name.starts_with("alsa_output.")
+        || name.starts_with("alsa_input.")
+        || name.starts_with("bluez_")
+}
+
+fn matcher_references_missing_hw(matcher: &NodeMatcher, live_node_names: &HashSet<String>) -> bool {
+    is_concrete_hardware_node_name(matcher.node_name.as_deref())
+        && matcher
+            .node_name
+            .as_deref()
+            .is_some_and(|name| !live_node_names.contains(name.trim()))
+}
+
+fn is_auto_route_name(name: &str) -> bool {
+    name.starts_with("Spojeno:")
+}
+
+fn is_auto_deny_name(name: &str) -> bool {
+    name.starts_with("Odpojeno:")
+}
+
+/// Vyčistí duplicity, vypnutá automatická pravidla (`Spojeno:` / `Odpojeno:`)
+/// a volitelně i pravidla odkazující na konkrétní odpojená HW zařízení (`alsa_*`, `bluez_*`).
+pub fn cleanup_rules_with_nodes(
+    cfg: &mut Config,
+    live_node_names: Option<&HashSet<String>>,
+) -> RulesCleanupSummary {
+    let mut summary = RulesCleanupSummary::default();
+
+    // 1. Odstranit vypnutá automatická pravidla
+    let before_route = cfg.route.len();
+    cfg.route
+        .retain(|r| r.enabled || !is_auto_route_name(&r.name));
+    summary.removed_disabled_auto_rules += before_route - cfg.route.len();
+
+    let before_deny = cfg.deny.len();
+    cfg.deny
+        .retain(|r| r.enabled || !is_auto_deny_name(&r.name));
+    summary.removed_disabled_auto_rules += before_deny - cfg.deny.len();
+
+    // 2. Odstranit pravidla na konkrétní neexistující HW zařízení
+    if let Some(live) = live_node_names {
+        let before_route = cfg.route.len();
+        cfg.route.retain(|r| {
+            !matcher_references_missing_hw(&r.source, live)
+                && !matcher_references_missing_hw(&r.target, live)
+        });
+        summary.removed_stale_hardware_rules += before_route - cfg.route.len();
+
+        let before_deny = cfg.deny.len();
+        cfg.deny.retain(|r| {
+            !matcher_references_missing_hw(&r.source, live)
+                && !matcher_references_missing_hw(&r.target, live)
+        });
+        summary.removed_stale_hardware_rules += before_deny - cfg.deny.len();
+    }
+
+    // 3. Deduplikace podle přesných matcherů (source, target) — preferuje zapnuté pravidlo
+    let mut route_keep: Vec<RouteRule> = Vec::with_capacity(cfg.route.len());
+    for rule in cfg.route.drain(..) {
+        if let Some(existing) = route_keep
+            .iter_mut()
+            .find(|e| e.source == rule.source && e.target == rule.target)
+        {
+            if !existing.enabled && rule.enabled {
+                *existing = rule;
+            }
+            summary.removed_duplicate_routes += 1;
+        } else {
+            route_keep.push(rule);
+        }
+    }
+    cfg.route = route_keep;
+
+    let mut deny_keep: Vec<DenyRule> = Vec::with_capacity(cfg.deny.len());
+    for rule in cfg.deny.drain(..) {
+        if let Some(existing) = deny_keep
+            .iter_mut()
+            .find(|e| e.source == rule.source && e.target == rule.target)
+        {
+            if !existing.enabled && rule.enabled {
+                *existing = rule;
+            }
+            summary.removed_duplicate_denies += 1;
+        } else {
+            deny_keep.push(rule);
+        }
+    }
+    cfg.deny = deny_keep;
+
+    summary
+}
+
+/// Vrací `true`, pokud jedna strana pravidla spoléhá na `instance = N` a druhá ne,
+/// přičemž pravidlo míří na aplikační stream (`Stream/*`).
+#[must_use]
+pub fn is_asymmetric_instance_rule(source: &NodeMatcher, target: &NodeMatcher) -> bool {
+    let touches_stream = source
+        .media_class
+        .as_deref()
+        .is_some_and(|c| c.starts_with("Stream/"))
+        || target
+            .media_class
+            .as_deref()
+            .is_some_and(|c| c.starts_with("Stream/"));
+    touches_stream && (source.instance.is_some() != target.instance.is_some())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmbiguousStreamGroup {
+    pub label: String,
+    pub count: usize,
+}
+
+/// Najde skupiny aktivních audio streamů se zcela identickými PipeWire metadaty (`count >= 2`),
+/// u kterých může restart aplikace prohodit pořadí (`instance = N`).
+#[must_use]
+pub fn detect_ambiguous_stream_groups(graph: &GraphSnapshot) -> Vec<AmbiguousStreamGroup> {
+    let mut groups: BTreeMap<(String, String, String, String, String, String, String, String), (String, usize)> =
+        BTreeMap::new();
+
+    for node in &graph.nodes {
+        let id = node.identity();
+        if !id.is_stream() {
+            continue;
+        }
+        let key = (
+            id.node_name.unwrap_or("").trim().to_string(),
+            id.node_description.unwrap_or("").trim().to_string(),
+            id.node_nick.unwrap_or("").trim().to_string(),
+            id.application_name.unwrap_or("").trim().to_string(),
+            id.media_name.unwrap_or("").trim().to_string(),
+            id.process_binary.unwrap_or("").trim().to_string(),
+            id.target_object.unwrap_or("").trim().to_string(),
+            id.media_class.unwrap_or("").trim().to_string(),
+        );
+        let short_label = id
+            .node_name
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| id.application_name.filter(|s| !s.trim().is_empty()))
+            .unwrap_or(node.label.as_str())
+            .trim()
+            .to_string();
+        let entry = groups.entry(key).or_insert((short_label, 0));
+        entry.1 += 1;
+    }
+
+    let mut out: Vec<AmbiguousStreamGroup> = groups
+        .into_values()
+        .filter(|(_, count)| *count >= 2)
+        .map(|(label, count)| AmbiguousStreamGroup { label, count })
+        .collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+    out
 }
 
 /// Vytvoří přesný matcher koncového portu (`node_name` + `application_name` + `media_class` + `port_name`),
@@ -650,14 +837,22 @@ fn record_manual_disconnect_opt_graph(
     let mut i = 0;
     while i < cfg.route.len() {
         let r = &mut cfg.route[i];
-        let matches = r.enabled
-            && matcher_matches_endpoint_opt_graph(&r.source, Some(out_node), Some(out_port), graph)
-            && matcher_matches_endpoint_opt_graph(&r.target, Some(in_node), Some(in_port), graph);
-        if matches {
+        let is_auto_or_port = r.name.starts_with("Spojeno:")
+            || (r.source.port_name.is_some() && r.target.port_name.is_some());
+        let matches = matcher_matches_endpoint_opt_graph(
+            &r.source,
+            Some(out_node),
+            Some(out_port),
+            graph,
+        ) && matcher_matches_endpoint_opt_graph(
+            &r.target,
+            Some(in_node),
+            Some(in_port),
+            graph,
+        );
+        if matches && (r.enabled || is_auto_or_port) {
             changed = true;
-            if r.name.starts_with("Spojeno:")
-                || (r.source.port_name.is_some() && r.target.port_name.is_some())
-            {
+            if is_auto_or_port {
                 cfg.route.remove(i);
                 continue;
             }
@@ -669,6 +864,33 @@ fn record_manual_disconnect_opt_graph(
     if !add_deny_rule {
         return if changed {
             DisconnectPersistResult::RemovedRouteOnly
+        } else {
+            DisconnectPersistResult::NoChange
+        };
+    }
+
+    // Odstranit případné duplicitní/vypnuté přesné deny záznamy pro stejný pár
+    let mut seen_exact = false;
+    let mut j = 0;
+    while j < cfg.deny.len() {
+        if cfg.deny[j].source == src_matcher && cfg.deny[j].target == dst_matcher {
+            if !seen_exact {
+                seen_exact = true;
+                if !cfg.deny[j].enabled {
+                    cfg.deny[j].enabled = true;
+                    changed = true;
+                }
+            } else {
+                cfg.deny.remove(j);
+                changed = true;
+                continue;
+            }
+        }
+        j += 1;
+    }
+    if seen_exact {
+        return if changed {
+            DisconnectPersistResult::SavedDenyRule
         } else {
             DisconnectPersistResult::NoChange
         };
@@ -690,15 +912,6 @@ fn record_manual_disconnect_opt_graph(
         } else {
             DisconnectPersistResult::NoChange
         };
-    }
-
-    if let Some(disabled_exact) = cfg
-        .deny
-        .iter_mut()
-        .find(|rule| !rule.enabled && rule.source == src_matcher && rule.target == dst_matcher)
-    {
-        disabled_exact.enabled = true;
-        return DisconnectPersistResult::SavedDenyRule;
     }
 
     let src_port_lbl = out_port.port_name.as_deref().unwrap_or("out");
@@ -765,24 +978,22 @@ fn record_manual_connect_opt_graph(
     let mut i = 0;
     while i < cfg.deny.len() {
         let rule = &mut cfg.deny[i];
-        let matches = rule.enabled
-            && matcher_matches_endpoint_opt_graph(
-                &rule.source,
-                Some(out_node),
-                Some(out_port),
-                graph,
-            )
-            && matcher_matches_endpoint_opt_graph(
-                &rule.target,
-                Some(in_node),
-                Some(in_port),
-                graph,
-            );
-        if matches {
+        let is_auto_or_port = rule.name.starts_with("Odpojeno:")
+            || (rule.source.port_name.is_some() && rule.target.port_name.is_some());
+        let matches = matcher_matches_endpoint_opt_graph(
+            &rule.source,
+            Some(out_node),
+            Some(out_port),
+            graph,
+        ) && matcher_matches_endpoint_opt_graph(
+            &rule.target,
+            Some(in_node),
+            Some(in_port),
+            graph,
+        );
+        if matches && (rule.enabled || is_auto_or_port) {
             changed = true;
-            if rule.name.starts_with("Odpojeno:")
-                || (rule.source.port_name.is_some() && rule.target.port_name.is_some())
-            {
+            if is_auto_or_port {
                 cfg.deny.remove(i);
                 continue;
             }
@@ -812,6 +1023,30 @@ fn record_manual_connect_opt_graph(
         }
     }
 
+    // Deduplikace / reaktivace případných přesných route záznamů pro stejný pár
+    let mut seen_exact = false;
+    let mut j = 0;
+    while j < cfg.route.len() {
+        if cfg.route[j].source == src_matcher && cfg.route[j].target == dst_matcher {
+            if !seen_exact {
+                seen_exact = true;
+                if !cfg.route[j].enabled || cfg.route[j].exclusive {
+                    cfg.route[j].enabled = true;
+                    cfg.route[j].exclusive = false;
+                    changed = true;
+                }
+            } else {
+                cfg.route.remove(j);
+                changed = true;
+                continue;
+            }
+        }
+        j += 1;
+    }
+    if seen_exact {
+        return changed;
+    }
+
     let already_routed = cfg.route.iter().any(|rule| {
         rule.enabled
             && matcher_matches_endpoint_opt_graph(
@@ -824,16 +1059,6 @@ fn record_manual_connect_opt_graph(
     });
     if already_routed {
         return changed;
-    }
-
-    if let Some(disabled_exact) = cfg
-        .route
-        .iter_mut()
-        .find(|rule| !rule.enabled && rule.source == src_matcher && rule.target == dst_matcher)
-    {
-        disabled_exact.enabled = true;
-        disabled_exact.exclusive = false;
-        return true;
     }
 
     let src_port_lbl = out_port.port_name.as_deref().unwrap_or("out");
@@ -1004,8 +1229,11 @@ fn pair_ports<'a>(
 fn matcher_matches_node_fields(matcher: &NodeMatcher, node: NodeIdentityRef<'_>) -> bool {
     matches_opt(&matcher.node_name, node.node_name)
         && matches_opt(&matcher.node_description, node.node_description)
+        && matches_opt(&matcher.node_nick, node.node_nick)
         && matches_opt(&matcher.application_name, node.application_name)
         && matches_opt(&matcher.media_name, node.media_name)
+        && matches_opt(&matcher.process_binary, node.process_binary)
+        && matches_opt(&matcher.target_object, node.target_object)
         && matches_opt(&matcher.media_class, node.media_class)
 }
 
@@ -1082,8 +1310,11 @@ fn matcher_matches_endpoint_opt_graph(
 
     let needs_node = matcher.node_name.is_some()
         || matcher.node_description.is_some()
+        || matcher.node_nick.is_some()
         || matcher.application_name.is_some()
         || matcher.media_name.is_some()
+        || matcher.process_binary.is_some()
+        || matcher.target_object.is_some()
         || matcher.media_class.is_some()
         || matcher.instance.is_some();
 
@@ -1166,9 +1397,12 @@ mod tests {
             id: 100,
             node_name: Some("Firefox".into()),
             node_description: None,
+            node_nick: None,
             application_name: Some("Firefox".into()),
             media_class: Some("Stream/Output/Audio".into()),
             media_name: None,
+            process_binary: None,
+            target_object: None,
             node_latency: None,
             node_rate: None,
         });
@@ -1191,9 +1425,12 @@ mod tests {
             id: 200,
             node_name: Some("crimp_mix".into()),
             node_description: Some("Crimp Mix".into()),
+            node_nick: None,
             application_name: None,
             media_class: Some("Audio/Sink".into()),
             media_name: None,
+            process_binary: None,
+            target_object: None,
             node_latency: None,
             node_rate: None,
         });
@@ -1216,9 +1453,12 @@ mod tests {
             id: 300,
             node_name: Some("alsa_output.pci-analog".into()),
             node_description: None,
+            node_nick: None,
             application_name: None,
             media_class: Some("Audio/Sink".into()),
             media_name: None,
+            process_binary: None,
+            target_object: None,
             node_latency: None,
             node_rate: None,
         });
@@ -1314,9 +1554,12 @@ mod tests {
             id: 400,
             node_name: Some("REAPER".into()),
             node_description: None,
+            node_nick: None,
             application_name: Some("REAPER".into()),
             media_class: Some("Stream/Output/Audio".into()),
             media_name: None,
+            process_binary: None,
+            target_object: None,
             node_latency: None,
             node_rate: None,
         });
@@ -1374,9 +1617,12 @@ mod tests {
             id: 1,
             node_name: Some("java".into()),
             node_description: None,
+            node_nick: None,
             application_name: None,
             media_class: Some("Stream/Output/Audio".into()),
             media_name: None,
+            process_binary: None,
+            target_object: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1403,9 +1649,12 @@ mod tests {
             id: 1,
             node_name: Some("OBS-Monitor".into()),
             node_description: None,
+            node_nick: None,
             application_name: Some("OBS".into()),
             media_class: Some("Stream/Output/Audio".into()),
             media_name: None,
+            process_binary: None,
+            target_object: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1420,9 +1669,12 @@ mod tests {
             id: 2,
             node_name: Some("alsa_output.test".into()),
             node_description: None,
+            node_nick: None,
             application_name: None,
             media_class: Some("Audio/Sink".into()),
             media_name: None,
+            process_binary: None,
+            target_object: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1483,9 +1735,12 @@ mod tests {
             id: 1,
             node_name: Some("alsa_input.usb-HyperX".into()),
             node_description: None,
+            node_nick: None,
             application_name: None,
             media_class: Some("Audio/Source".into()),
             media_name: None,
+            process_binary: None,
+            target_object: None,
             node_latency: None,
             node_rate: None,
         });
@@ -1502,9 +1757,12 @@ mod tests {
                 id: node_id,
                 node_name: Some("cs2".into()),
                 node_description: None,
+                node_nick: None,
                 application_name: Some("cs2".into()),
                 media_class: Some("Stream/Input/Audio".into()),
                 media_name: None,
+                process_binary: None,
+                target_object: None,
                 node_latency: None,
                 node_rate: None,
             });
@@ -1546,9 +1804,12 @@ mod tests {
             id: 118,
             node_name: Some("vesktop".into()),
             node_description: None,
+            node_nick: None,
             application_name: Some("vesktop".into()),
             media_class: Some("Stream/Output/Audio".into()),
             media_name: None,
+            process_binary: None,
+            target_object: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1566,9 +1827,12 @@ mod tests {
             id: 88,
             node_name: Some("OBS".into()),
             node_description: None,
+            node_nick: None,
             application_name: Some("OBS".into()),
             media_class: Some("Stream/Input/Audio".into()),
             media_name: None,
+            process_binary: None,
+            target_object: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1583,9 +1847,12 @@ mod tests {
             id: 101,
             node_name: Some("OBS".into()),
             node_description: None,
+            node_nick: None,
             application_name: Some("OBS".into()),
             media_class: Some("Stream/Input/Audio".into()),
             media_name: None,
+            process_binary: None,
+            target_object: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1630,9 +1897,12 @@ mod tests {
             id: 84,
             node_name: Some("java".into()),
             node_description: None,
+            node_nick: None,
             application_name: Some("java".into()),
             media_class: Some("Stream/Output/Audio".into()),
             media_name: None,
+            process_binary: None,
+            target_object: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1647,9 +1917,12 @@ mod tests {
             id: 53,
             node_name: Some("alsa_output.pci".into()),
             node_description: None,
+            node_nick: None,
             application_name: None,
             media_class: Some("Audio/Sink".into()),
             media_name: None,
+            process_binary: None,
+            target_object: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1664,9 +1937,12 @@ mod tests {
             id: 101,
             node_name: Some("OBS".into()),
             node_description: None,
+            node_nick: None,
             application_name: Some("OBS".into()),
             media_class: Some("Stream/Input/Audio".into()),
             media_name: None,
+            process_binary: None,
+            target_object: None,
             node_latency: None,
             node_rate: None,
         };
@@ -1765,8 +2041,11 @@ mod tests {
                     id,
                     node_name: Some("OBS".into()),
                     node_description: None,
+                    node_nick: None,
                     application_name: Some("OBS".into()),
                     media_name: None,
+                    process_binary: None,
+                    target_object: None,
                     media_class: Some("Stream/Input/Audio".into()),
                     node_latency: None,
                     node_rate: None,
@@ -1786,8 +2065,11 @@ mod tests {
                     id,
                     node_name: Some("OBS-Monitor".into()),
                     node_description: None,
+                    node_nick: None,
                     application_name: Some("OBS".into()),
                     media_name: None,
+                    process_binary: None,
+                    target_object: None,
                     media_class: Some("Stream/Output/Audio".into()),
                     node_latency: None,
                     node_rate: None,
@@ -1805,8 +2087,11 @@ mod tests {
             id: 80,
             node_name: Some("java".into()),
             node_description: None,
+            node_nick: None,
             application_name: Some("java".into()),
             media_name: None,
+            process_binary: None,
+            target_object: None,
             media_class: Some("Stream/Output/Audio".into()),
             node_latency: None,
             node_rate: None,
@@ -1822,8 +2107,11 @@ mod tests {
             id: 53,
             node_name: Some("alsa_output.pci".into()),
             node_description: None,
+            node_nick: None,
             application_name: None,
             media_name: None,
+            process_binary: None,
+            target_object: None,
             media_class: Some("Audio/Sink".into()),
             node_latency: None,
             node_rate: None,
@@ -2028,5 +2316,269 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn exact_matcher_omits_instance_when_metadata_is_unique() {
+        let mc_game = NodeInfo {
+            id: 10,
+            node_name: Some("java".into()),
+            node_description: None,
+            node_nick: None,
+            application_name: Some("java".into()),
+            media_name: Some("OpenAL Soft".into()),
+            process_binary: Some("java".into()),
+            target_object: None,
+            media_class: Some("Stream/Output/Audio".into()),
+            node_latency: None,
+            node_rate: None,
+        };
+        let voice_chat = NodeInfo {
+            id: 11,
+            media_name: Some("Simple Voice Chat".into()),
+            ..mc_game.clone()
+        };
+        let dup_a = NodeInfo {
+            id: 20,
+            node_name: Some("OBS".into()),
+            node_description: None,
+            node_nick: None,
+            application_name: Some("OBS".into()),
+            media_name: None,
+            process_binary: Some("obs".into()),
+            target_object: None,
+            media_class: Some("Stream/Input/Audio".into()),
+            node_latency: None,
+            node_rate: None,
+        };
+        let dup_b = NodeInfo {
+            id: 21,
+            ..dup_a.clone()
+        };
+        let nodes = [&mc_game, &voice_chat, &dup_a, &dup_b];
+
+        let m_game = exact_node_matcher_for_identities(
+            mc_game.identity(),
+            nodes.iter().map(|n| n.identity()),
+            Some("output_FL"),
+        )
+        .expect("matcher");
+        assert_eq!(m_game.instance, None);
+        assert_eq!(m_game.media_name.as_deref(), Some("OpenAL Soft"));
+        assert_eq!(m_game.process_binary.as_deref(), Some("java"));
+
+        let m_dup_b = exact_node_matcher_for_identities(
+            dup_b.identity(),
+            nodes.iter().map(|n| n.identity()),
+            Some("input_FL"),
+        )
+        .expect("matcher");
+        assert_eq!(m_dup_b.instance, Some(1));
+    }
+
+    #[test]
+    fn manual_connect_removes_disabled_opposing_deny_and_deduplicates_routes() {
+        let out_node = NodeInfo {
+            id: 1,
+            node_name: Some("java".into()),
+            node_description: None,
+            node_nick: None,
+            application_name: Some("java".into()),
+            media_name: Some("Game Audio".into()),
+            process_binary: Some("java".into()),
+            target_object: None,
+            media_class: Some("Stream/Output/Audio".into()),
+            node_latency: None,
+            node_rate: None,
+        };
+        let out_port = PortInfo {
+            id: 11,
+            node_id: 1,
+            port_name: Some("output_FL".into()),
+            direction: PortDirection::Output,
+            channel: Some("FL".into()),
+        };
+        let in_node = NodeInfo {
+            id: 2,
+            node_name: Some("crimp_stream_game".into()),
+            node_description: None,
+            node_nick: None,
+            application_name: None,
+            media_name: None,
+            process_binary: None,
+            target_object: None,
+            media_class: Some("Audio/Sink".into()),
+            node_latency: None,
+            node_rate: None,
+        };
+        let in_port = PortInfo {
+            id: 21,
+            node_id: 2,
+            port_name: Some("playback_FL".into()),
+            direction: PortDirection::Input,
+            channel: Some("FL".into()),
+        };
+        let mut graph = AudioGraph::new();
+        graph.upsert_node(out_node.clone());
+        graph.upsert_port(out_port.clone());
+        graph.upsert_node(in_node.clone());
+        graph.upsert_port(in_port.clone());
+
+        let src_m = endpoint_matcher_in_graph(&graph, &out_node, &out_port).expect("src");
+        let dst_m = endpoint_matcher_in_graph(&graph, &in_node, &in_port).expect("dst");
+        let mut cfg = Config {
+            deny: vec![DenyRule {
+                name: "Odpojeno: old".into(),
+                enabled: false,
+                source: src_m.clone(),
+                target: dst_m.clone(),
+            }],
+            route: vec![
+                RouteRule {
+                    name: "Spojeno: dup1".into(),
+                    enabled: false,
+                    exclusive: true,
+                    source: src_m.clone(),
+                    target: dst_m.clone(),
+                },
+                RouteRule {
+                    name: "Spojeno: dup2".into(),
+                    enabled: true,
+                    exclusive: false,
+                    source: src_m,
+                    target: dst_m,
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert!(record_manual_connect_in_graph(
+            &mut cfg, &graph, &out_node, &out_port, &in_node, &in_port
+        ));
+        assert!(cfg.deny.is_empty());
+        assert_eq!(cfg.route.len(), 1);
+        assert!(cfg.route[0].enabled);
+        assert!(!cfg.route[0].exclusive);
+    }
+
+    #[test]
+    fn cleanup_rules_and_diagnostics_detect_duplicates_stale_hw_and_ambiguity() {
+        let m_live = NodeMatcher {
+            node_name: Some("alsa_output.usb-Headset.analog-stereo".into()),
+            media_class: Some("Audio/Sink".into()),
+            ..Default::default()
+        };
+        let m_dead = NodeMatcher {
+            node_name: Some("alsa_output.pci-0000_0c_00.6.analog-stereo".into()),
+            media_class: Some("Audio/Sink".into()),
+            ..Default::default()
+        };
+        let m_stream_no_inst = NodeMatcher {
+            node_name: Some("java".into()),
+            media_class: Some("Stream/Output/Audio".into()),
+            ..Default::default()
+        };
+        let m_stream_inst = NodeMatcher {
+            node_name: Some("OBS".into()),
+            media_class: Some("Stream/Input/Audio".into()),
+            instance: Some(4),
+            ..Default::default()
+        };
+
+        assert!(is_asymmetric_instance_rule(&m_stream_no_inst, &m_stream_inst));
+        assert!(!is_asymmetric_instance_rule(&m_stream_no_inst, &m_live));
+
+        let mut cfg = Config {
+            route: vec![
+                RouteRule {
+                    name: "Spojeno: off".into(),
+                    enabled: false,
+                    exclusive: false,
+                    source: m_stream_no_inst.clone(),
+                    target: m_live.clone(),
+                },
+                RouteRule {
+                    name: "Dead HW".into(),
+                    enabled: true,
+                    exclusive: false,
+                    source: m_stream_no_inst.clone(),
+                    target: m_dead.clone(),
+                },
+                RouteRule {
+                    name: "Keep".into(),
+                    enabled: true,
+                    exclusive: false,
+                    source: m_stream_no_inst.clone(),
+                    target: m_live.clone(),
+                },
+                RouteRule {
+                    name: "Dup".into(),
+                    enabled: true,
+                    exclusive: false,
+                    source: m_stream_no_inst.clone(),
+                    target: m_live.clone(),
+                },
+            ],
+            deny: vec![
+                DenyRule {
+                    name: "Odpojeno: off".into(),
+                    enabled: false,
+                    source: m_stream_no_inst.clone(),
+                    target: m_live.clone(),
+                },
+                DenyRule {
+                    name: "Dead deny".into(),
+                    enabled: true,
+                    source: m_dead,
+                    target: m_stream_no_inst.clone(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut live = HashSet::new();
+        live.insert("alsa_output.usb-Headset.analog-stereo".to_string());
+        let summary = cleanup_rules_with_nodes(&mut cfg, Some(&live));
+        assert_eq!(summary.removed_disabled_auto_rules, 2);
+        assert_eq!(summary.removed_stale_hardware_rules, 2);
+        assert_eq!(summary.removed_duplicate_routes, 1);
+        assert_eq!(summary.total_removed(), 5);
+        assert_eq!(cfg.route.len(), 1);
+        assert_eq!(cfg.route[0].name, "Keep");
+        assert!(cfg.deny.is_empty());
+
+        let make_snap = |id: u32, name: &str, media_name: Option<&str>| {
+            crate::graph::NodeSnapshot {
+                id,
+                label: name.into(),
+                node_name: Some(name.into()),
+                node_description: None,
+                node_nick: None,
+                application_name: Some(name.into()),
+                media_name: media_name.map(str::to_string),
+                process_binary: None,
+                target_object: None,
+                media_class: Some("Stream/Input/Audio".into()),
+                node_latency: None,
+                node_rate: None,
+                is_virtual_crimp: false,
+                has_custom_alias: false,
+                output_ports: vec![],
+                input_ports: vec![],
+            }
+        };
+        let snap = GraphSnapshot {
+            nodes: vec![
+                make_snap(1, "OBS", None),
+                make_snap(2, "OBS", None),
+                make_snap(3, "java", Some("OpenAL Soft")),
+                make_snap(4, "java", Some("Simple Voice Chat")),
+            ],
+            links: vec![],
+        };
+        let amb = detect_ambiguous_stream_groups(&snap);
+        assert_eq!(amb.len(), 1);
+        assert_eq!(amb[0].label, "OBS");
+        assert_eq!(amb[0].count, 2);
     }
 }

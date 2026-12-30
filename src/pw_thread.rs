@@ -14,6 +14,7 @@ use pipewire::link::Link;
 use pipewire::metadata::{Metadata, MetadataListener};
 use pipewire::node::Node;
 use pipewire::properties::properties;
+use pipewire::proxy::ProxyT;
 use pipewire::registry::{GlobalObject, RegistryRc};
 use pipewire::spa::utils::dict::DictRef;
 use pipewire::types::ObjectType;
@@ -33,9 +34,13 @@ use tracing::{debug, error, info, warn};
 
 const MAX_DENIED_HISTORY: usize = 128;
 const HOT_RELOAD_INTERVAL: Duration = Duration::from_millis(1200);
+const DEBOUNCE_RESCAN_INTERVAL: Duration = Duration::from_millis(250);
 const IN_FLIGHT_LINK_TTL: Duration = Duration::from_secs(4);
 const RESYNC_COOLDOWN: Duration = Duration::from_millis(450);
 const STARTUP_DEFAULT_WINDOW: Duration = Duration::from_secs(6);
+const DEFAULT_ENFORCE_MAX_ATTEMPTS: u32 = 3;
+const DEFAULT_ENFORCE_WINDOW: Duration = Duration::from_secs(15);
+const DEFAULT_ENFORCE_PAUSE: Duration = Duration::from_secs(60);
 const PW_FATAL_CORE_ERRNOS: &[i32] = &[-5, -32, -104, -107, -108];
 
 #[derive(Debug, Error)]
@@ -331,6 +336,66 @@ struct VirtualSinkEntry {
     proxy: Node,
 }
 
+#[allow(dead_code)]
+struct PendingLink {
+    proxy: Link,
+    proxy_id: u32,
+    output_node_id: u32,
+    output_port_id: u32,
+    input_node_id: u32,
+    input_port_id: u32,
+    rule_name: String,
+    created_at: Instant,
+}
+
+#[derive(Default)]
+struct DefaultEnforceGuard {
+    window_start: Option<Instant>,
+    attempts: u32,
+    paused_until: Option<Instant>,
+}
+
+impl DefaultEnforceGuard {
+    fn reset(&mut self) {
+        self.window_start = None;
+        self.attempts = 0;
+        self.paused_until = None;
+    }
+
+    fn is_paused(&mut self, now: Instant) -> bool {
+        if let Some(until) = self.paused_until {
+            if now < until {
+                return true;
+            }
+            self.paused_until = None;
+            self.window_start = None;
+            self.attempts = 0;
+        }
+        false
+    }
+
+    fn record_apply(&mut self, now: Instant, key: &str, name: &str) {
+        let within_window = self
+            .window_start
+            .is_some_and(|start| now.duration_since(start) < DEFAULT_ENFORCE_WINDOW);
+        if !within_window {
+            self.window_start = Some(now);
+            self.attempts = 1;
+            return;
+        }
+        self.attempts += 1;
+        if self.attempts > DEFAULT_ENFORCE_MAX_ATTEMPTS {
+            self.paused_until = Some(now + DEFAULT_ENFORCE_PAUSE);
+            warn!(
+                key,
+                node_name = %name,
+                pause_secs = DEFAULT_ENFORCE_PAUSE.as_secs(),
+                "Externí proces opakovaně přepisuje výchozí zařízení; pozastavuji vynucování proti cyklickému přetahování"
+            );
+        }
+    }
+}
+
 struct DaemonState {
     config_path: PathBuf,
     last_config_mtime: Option<SystemTime>,
@@ -349,6 +414,9 @@ struct DaemonState {
     _default_listener: Option<MetadataListener>,
     virtual_sinks: BTreeMap<String, VirtualSinkEntry>,
     in_flight_links: HashMap<(u32, u32), Instant>,
+    pending_links: HashMap<(u32, u32), PendingLink>,
+    failed_proxy_ids: Rc<RefCell<HashSet<u32>>>,
+    rescan_due_at: Option<Instant>,
     manual_quantum_override: Option<u32>,
     manual_rate_override: Option<u32>,
     last_applied_quantum: Option<u32>,
@@ -358,6 +426,8 @@ struct DaemonState {
     last_applied_default_source: Option<String>,
     pending_default_sink_sync: bool,
     pending_default_source_sync: bool,
+    default_sink_guard: DefaultEnforceGuard,
+    default_source_guard: DefaultEnforceGuard,
     started_at: Instant,
     last_pw_settings_sync_at: Option<Instant>,
     last_dsp_sync_at: Option<Instant>,
@@ -375,6 +445,7 @@ impl DaemonState {
         core: CoreRc,
         registry: RegistryRc,
         runtime: Rc<RefCell<PwRuntimeState>>,
+        failed_proxy_ids: Rc<RefCell<HashSet<u32>>>,
     ) -> Self {
         let mtime = fs::metadata(&config_path).and_then(|m| m.modified()).ok();
         let pending_default_sink_sync = initial_config.pw_settings.default_audio_sink.is_some();
@@ -398,6 +469,9 @@ impl DaemonState {
             _default_listener: None,
             virtual_sinks: BTreeMap::new(),
             in_flight_links: HashMap::new(),
+            pending_links: HashMap::new(),
+            failed_proxy_ids,
+            rescan_due_at: None,
             manual_quantum_override: None,
             manual_rate_override: None,
             last_applied_quantum: None,
@@ -407,6 +481,8 @@ impl DaemonState {
             last_applied_default_source: None,
             pending_default_sink_sync,
             pending_default_source_sync,
+            default_sink_guard: DefaultEnforceGuard::default(),
+            default_source_guard: DefaultEnforceGuard::default(),
             started_at: Instant::now(),
             last_pw_settings_sync_at: None,
             last_dsp_sync_at: None,
@@ -415,6 +491,54 @@ impl DaemonState {
             blocked_total: 0,
             routes_applied_total: 0,
         }
+    }
+
+    fn schedule_rescan(&mut self) {
+        self.rescan_due_at = Some(Instant::now() + DEBOUNCE_RESCAN_INTERVAL);
+    }
+
+    fn flush_scheduled_rescan(&mut self) {
+        if self
+            .rescan_due_at
+            .is_some_and(|due| Instant::now() >= due)
+        {
+            self.rescan_due_at = None;
+            self.enforce_all_links();
+            self.reconcile_routes();
+            self.reconcile_default_devices();
+            self.reconcile_dsp();
+        }
+    }
+
+    fn prune_pending_links(&mut self, now: Instant) {
+        let failed: HashSet<u32> = self.failed_proxy_ids.borrow_mut().drain().collect();
+        if !failed.is_empty() {
+            let failed_keys: Vec<(u32, u32)> = self
+                .pending_links
+                .iter()
+                .filter(|(_, p)| failed.contains(&p.proxy_id))
+                .map(|(k, _)| *k)
+                .collect();
+            for key in failed_keys {
+                if let Some(pending) = self.pending_links.remove(&key) {
+                    self.in_flight_links.remove(&key);
+                    debug!(
+                        rule = %pending.rule_name,
+                        proxy_id = pending.proxy_id,
+                        output_node_id = pending.output_node_id,
+                        output_port_id = pending.output_port_id,
+                        input_node_id = pending.input_node_id,
+                        input_port_id = pending.input_port_id,
+                        "Vyčištěn neúspěšný požadavek na PipeWire link (bude zopakován při dalším rescanu)"
+                    );
+                }
+            }
+        }
+
+        self.in_flight_links
+            .retain(|_, created_at| now.duration_since(*created_at) < IN_FLIGHT_LINK_TTL);
+        self.pending_links
+            .retain(|_, pending| now.duration_since(pending.created_at) < IN_FLIGHT_LINK_TTL);
     }
 
     fn on_global_added(&mut self, global: &GlobalObject<&DictRef>) {
@@ -442,8 +566,13 @@ impl DaemonState {
                         id: global.id,
                         node_name: props.get("node.name").map(str::to_string),
                         node_description: props.get("node.description").map(str::to_string),
+                        node_nick: props.get("node.nick").map(str::to_string),
                         application_name: props.get("application.name").map(str::to_string),
                         media_name: props.get("media.name").map(str::to_string),
+                        process_binary: props
+                            .get("application.process.binary")
+                            .map(str::to_string),
+                        target_object: props.get("target.object").map(str::to_string),
                         media_class: props.get("media.class").map(str::to_string),
                         node_latency: props.get("node.latency").map(str::to_string),
                         node_rate: props.get("node.rate").map(str::to_string),
@@ -456,9 +585,7 @@ impl DaemonState {
                     );
                     self.graph.upsert_node(info);
                     self.enforce_all_links();
-                    self.reconcile_routes();
-                    self.reconcile_default_devices();
-                    self.reconcile_dsp();
+                    self.schedule_rescan();
                 }
             }
             ObjectType::Port => {
@@ -474,7 +601,7 @@ impl DaemonState {
                     };
                     self.graph.upsert_port(info);
                     self.enforce_all_links();
-                    self.reconcile_routes();
+                    self.schedule_rescan();
                 }
             }
             ObjectType::Link => {
@@ -493,6 +620,21 @@ impl DaemonState {
                 {
                     self.in_flight_links
                         .remove(&(output_port_id, input_port_id));
+                    if let Some(pending) = self
+                        .pending_links
+                        .remove(&(output_port_id, input_port_id))
+                    {
+                        self.routes_applied_total += 1;
+                        info!(
+                            rule = %pending.rule_name,
+                            link_id = global.id,
+                            output_node_id,
+                            output_port_id,
+                            input_node_id,
+                            input_port_id,
+                            "Potvrzen vynucený PipeWire link"
+                        );
+                    }
                     self.graph.upsert_link(LinkInfo {
                         id: global.id,
                         output_node_id,
@@ -501,7 +643,7 @@ impl DaemonState {
                         input_port_id,
                     });
                     if !self.enforce_single_link(global.id) {
-                        self.reconcile_routes();
+                        self.schedule_rescan();
                     }
                 }
             }
@@ -647,8 +789,13 @@ impl DaemonState {
         }
         if self.graph.remove_global(id) {
             debug!(id, "Globální PipeWire objekt odebrán");
-            self.reconcile_routes();
-            self.reconcile_dsp();
+            self.pending_links.retain(|_, p| {
+                p.output_node_id != id
+                    && p.input_node_id != id
+                    && p.output_port_id != id
+                    && p.input_port_id != id
+            });
+            self.schedule_rescan();
         }
     }
 
@@ -725,8 +872,7 @@ impl DaemonState {
 
     fn reconcile_routes(&mut self) {
         let now = Instant::now();
-        self.in_flight_links
-            .retain(|_, created_at| now.duration_since(*created_at) < IN_FLIGHT_LINK_TTL);
+        self.prune_pending_links(now);
 
         let in_flight_pairs: HashSet<(u32, u32)> = self.in_flight_links.keys().copied().collect();
         let actions = self
@@ -768,6 +914,27 @@ impl DaemonState {
                         continue;
                     }
 
+                    // Ověřit, že oba uzly i oba porty stále existují v živém registru
+                    let out_valid = self.graph.node(output_node_id).is_some()
+                        && self.graph.port(output_port_id).is_some_and(|p| {
+                            p.node_id == output_node_id && p.direction == PortDirection::Output
+                        });
+                    let in_valid = self.graph.node(input_node_id).is_some()
+                        && self.graph.port(input_port_id).is_some_and(|p| {
+                            p.node_id == input_node_id && p.direction == PortDirection::Input
+                        });
+                    if !out_valid || !in_valid {
+                        debug!(
+                            rule = %rule_name,
+                            output_node_id,
+                            output_port_id,
+                            input_node_id,
+                            input_port_id,
+                            "Přeskakuji vytvoření linku — uzel nebo port již není v živém grafu"
+                        );
+                        continue;
+                    }
+
                     let props = properties! {
                         "link.output.node" => output_node_id.to_string(),
                         "link.output.port" => output_port_id.to_string(),
@@ -777,17 +944,31 @@ impl DaemonState {
                     };
 
                     match self.core.create_object::<Link>(&link_factory, &props) {
-                        Ok(_link_proxy) => {
+                        Ok(link_proxy) => {
+                            let proxy_id = link_proxy.upcast_ref().id();
                             self.in_flight_links
                                 .insert((output_port_id, input_port_id), now);
-                            self.routes_applied_total += 1;
-                            info!(
+                            self.pending_links.insert(
+                                (output_port_id, input_port_id),
+                                PendingLink {
+                                    proxy: link_proxy,
+                                    proxy_id,
+                                    output_node_id,
+                                    output_port_id,
+                                    input_node_id,
+                                    input_port_id,
+                                    rule_name: rule_name.clone(),
+                                    created_at: now,
+                                },
+                            );
+                            debug!(
                                 rule = %rule_name,
+                                proxy_id,
                                 output_node_id,
                                 output_port_id,
                                 input_node_id,
                                 input_port_id,
-                                "Vytvořen vynucený PipeWire link"
+                                "Odeslán požadavek na vytvoření PipeWire linku"
                             );
                         }
                         Err(err) => warn!(
@@ -1244,18 +1425,17 @@ impl DaemonState {
         let Some(meta) = &self.default_metadata else {
             return;
         };
+        let now = Instant::now();
         let rt = self.runtime.borrow().clone();
         let startup_window = self.started_at.elapsed() < STARTUP_DEFAULT_WINDOW;
         let allow_resync = self
             .last_default_sync_at
             .is_none_or(|t| t.elapsed() >= RESYNC_COOLDOWN);
-        let desired_sink = self.engine.config().pw_settings.default_audio_sink.clone();
-        let desired_source = self
-            .engine
-            .config()
-            .pw_settings
-            .default_audio_source
-            .clone();
+        let pw_cfg = &self.engine.config().pw_settings;
+        let desired_sink = pw_cfg.default_audio_sink.clone();
+        let desired_source = pw_cfg.default_audio_source.clone();
+        let enforce_sink = pw_cfg.enforce_default_sink;
+        let enforce_source = pw_cfg.enforce_default_source;
         let sink_present = desired_sink.as_deref().is_some_and(|name| {
             self.graph
                 .nodes()
@@ -1272,29 +1452,35 @@ impl DaemonState {
             meta,
             DefaultDeviceKind::Sink,
             desired_sink,
+            enforce_sink,
             &mut self.last_applied_default_sink,
             &mut self.pending_default_sink_sync,
+            &mut self.default_sink_guard,
             rt.default_audio_sink.as_deref(),
             rt.default_configured_sink.as_deref(),
             sink_present,
             startup_window,
             allow_resync,
+            now,
         );
         wrote_any |= reconcile_default_slot(
             meta,
             DefaultDeviceKind::Source,
             desired_source,
+            enforce_source,
             &mut self.last_applied_default_source,
             &mut self.pending_default_source_sync,
+            &mut self.default_source_guard,
             rt.default_audio_source.as_deref(),
             rt.default_configured_source.as_deref(),
             source_present,
             startup_window,
             allow_resync,
+            now,
         );
 
         if wrote_any {
-            self.last_default_sync_at = Some(Instant::now());
+            self.last_default_sync_at = Some(now);
         }
     }
 
@@ -1435,6 +1621,7 @@ impl DaemonState {
 
     fn periodic_sync(&mut self) {
         let _ = self.reload_from_disk_if_changed(false);
+        self.prune_pending_links(Instant::now());
         self.reconcile_pw_settings();
         self.reconcile_default_devices();
         self.reconcile_dsp();
@@ -1597,34 +1784,64 @@ fn reconcile_default_slot(
     meta: &Metadata,
     kind: DefaultDeviceKind,
     desired: Option<String>,
+    enforce: bool,
     last_applied: &mut Option<String>,
     pending_sync: &mut bool,
+    guard: &mut DefaultEnforceGuard,
     observed_active: Option<&str>,
     observed_configured: Option<&str>,
     node_present: bool,
     startup_window: bool,
     allow_resync: bool,
+    now: Instant,
 ) -> bool {
+    let key = match kind {
+        DefaultDeviceKind::Sink => "default.audio.sink",
+        DefaultDeviceKind::Source => "default.audio.source",
+    };
+
     match desired {
         Some(name) => {
             let active_matches = observed_active == Some(name.as_str())
                 && observed_configured == Some(name.as_str());
             let config_changed = last_applied.as_deref() != Some(name.as_str());
-            let wrote = if config_changed
-                || ((*pending_sync || startup_window) && !active_matches && allow_resync)
-            {
-                apply_default_device_metadata(meta, kind, Some(&name));
+
+            // Nikdy nenastavovat neexistující / odpojené zařízení
+            if !node_present {
+                if !startup_window {
+                    *pending_sync = false;
+                }
+                return false;
+            }
+
+            if active_matches {
                 *last_applied = Some(name);
+                *pending_sync = false;
+                return false;
+            }
+
+            let should_apply = if enforce {
+                (config_changed || *pending_sync || allow_resync) && !guard.is_paused(now)
+            } else {
+                // Bez enforce aplikovat jen jednou při načtení / explicitní změně konfigurace;
+                // externí přepnutí v KDE Plasma / wpctl pak už nikdy nepřepisovat zpět.
+                config_changed || *pending_sync
+            };
+
+            if should_apply {
+                apply_default_device_metadata(meta, kind, Some(&name));
+                *last_applied = Some(name.clone());
+                *pending_sync = false;
+                if enforce {
+                    guard.record_apply(now, key, &name);
+                }
                 true
             } else {
                 false
-            };
-            if node_present && active_matches && !startup_window {
-                *pending_sync = false;
             }
-            wrote
         }
         None => {
+            guard.reset();
             let wrote = if last_applied.is_some() {
                 apply_default_device_metadata(meta, kind, None);
                 *last_applied = None;
@@ -1784,9 +2001,11 @@ fn run_single_pipewire_session(
 
     let runtime = Rc::new(RefCell::new(PwRuntimeState::default()));
     let disconnect_flag = Rc::new(std::cell::Cell::new(false));
+    let failed_proxy_ids = Rc::new(RefCell::new(HashSet::<u32>::new()));
 
     let runtime_core = Rc::clone(&runtime);
     let disconnect_core = Rc::clone(&disconnect_flag);
+    let failed_core = Rc::clone(&failed_proxy_ids);
     let mainloop_err = mainloop.clone();
     let _core_listener: CoreListener = core
         .add_listener_local()
@@ -1809,6 +2028,9 @@ fn run_single_pipewire_session(
                 disconnect_core.set(true);
                 mainloop_err.quit();
             } else {
+                if id != pw::core::PW_ID_CORE {
+                    failed_core.borrow_mut().insert(id);
+                }
                 warn!(
                     id,
                     seq,
@@ -1827,6 +2049,7 @@ fn run_single_pipewire_session(
         core,
         registry.clone(),
         Rc::clone(&runtime),
+        failed_proxy_ids,
     );
     initial_state.manual_quantum_override = overrides.quantum;
     initial_state.manual_rate_override = overrides.rate;
@@ -2037,9 +2260,11 @@ fn run_single_pipewire_session(
                 match kind {
                     DefaultDeviceKind::Sink => {
                         next_cfg.pw_settings.default_audio_sink = cleaned.clone();
+                        st.default_sink_guard.reset();
                     }
                     DefaultDeviceKind::Source => {
                         next_cfg.pw_settings.default_audio_source = cleaned.clone();
+                        st.default_source_guard.reset();
                     }
                 }
                 st.last_default_sync_at = None;
@@ -2107,6 +2332,15 @@ fn run_single_pipewire_session(
     });
     let _ = hot_reload_timer.update_timer(Some(HOT_RELOAD_INTERVAL), Some(HOT_RELOAD_INTERVAL));
 
+    let state_debounce = Rc::clone(&state);
+    let debounce_timer = mainloop.loop_().add_timer(move |_| {
+        state_debounce.borrow_mut().flush_scheduled_rescan();
+    });
+    let _ = debounce_timer.update_timer(
+        Some(DEBOUNCE_RESCAN_INTERVAL),
+        Some(DEBOUNCE_RESCAN_INTERVAL),
+    );
+
     info!("PipeWire smyčka spuštěna");
     mainloop.run();
     info!("PipeWire smyčka ukončena");
@@ -2117,6 +2351,7 @@ fn run_single_pipewire_session(
         overrides.rate = st.manual_rate_override;
     }
 
+    drop(debounce_timer);
     drop(hot_reload_timer);
     let returned_rx = cmd_listener.deattach();
     let should_reconnect = disconnect_flag.get() && !shutdown_flag.load(Ordering::SeqCst);

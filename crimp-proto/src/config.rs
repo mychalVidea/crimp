@@ -38,9 +38,15 @@ pub struct NodeMatcher {
     pub node_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_nick: Option<String>,
     pub application_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_object: Option<String>,
     pub media_class: Option<String>,
     pub port_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,8 +58,11 @@ impl NodeMatcher {
     pub fn is_empty(&self) -> bool {
         self.node_name.is_none()
             && self.node_description.is_none()
+            && self.node_nick.is_none()
             && self.application_name.is_none()
             && self.media_name.is_none()
+            && self.process_binary.is_none()
+            && self.target_object.is_none()
             && self.media_class.is_none()
             && self.port_name.is_none()
     }
@@ -120,6 +129,12 @@ pub struct PwSettingsConfig {
     pub log_level: Option<u8>,
     pub default_audio_sink: Option<String>,
     pub default_audio_source: Option<String>,
+    /// Pokud je `true`, daemon bude aktivně přepisovat externí změny `default.audio.sink` zpět na uloženou hodnotu.
+    #[serde(default)]
+    pub enforce_default_sink: bool,
+    /// Pokud je `true`, daemon bude aktivně přepisovat externí změny `default.audio.source` zpět na uloženou hodnotu.
+    #[serde(default)]
+    pub enforce_default_source: bool,
 }
 
 /// Dynamický DSP profil: pokud v grafu existuje odpovídající uzel (např. DAW nebo hra),
@@ -770,5 +785,16 @@ mod tests {
         let reloaded = load_existing(&tmp).expect("load_existing must parse saved config");
         let _ = fs::remove_file(&tmp);
         assert_eq!(reloaded, cfg);
+    }
+
+    #[test]
+    fn enforce_default_flags_default_to_false_for_existing_configs() {
+        let legacy = r#"
+            [pw_settings]
+            default_audio_sink = "alsa_output.pci-0000_0c_00.6.analog-stereo"
+        "#;
+        let cfg: Config = toml::from_str(legacy).expect("parses legacy config");
+        assert!(!cfg.pw_settings.enforce_default_sink);
+        assert!(!cfg.pw_settings.enforce_default_source);
     }
 }

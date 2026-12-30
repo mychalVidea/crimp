@@ -27,9 +27,15 @@ pub struct NodeInfo {
     pub id: u32,
     pub node_name: Option<String>,
     pub node_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_nick: Option<String>,
     pub application_name: Option<String>,
     #[serde(default)]
     pub media_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_object: Option<String>,
     pub media_class: Option<String>,
     #[serde(default)]
     pub node_latency: Option<String>,
@@ -44,8 +50,11 @@ pub struct NodeIdentityRef<'a> {
     pub id: u32,
     pub node_name: Option<&'a str>,
     pub node_description: Option<&'a str>,
+    pub node_nick: Option<&'a str>,
     pub application_name: Option<&'a str>,
     pub media_name: Option<&'a str>,
+    pub process_binary: Option<&'a str>,
+    pub target_object: Option<&'a str>,
     pub media_class: Option<&'a str>,
 }
 
@@ -54,8 +63,11 @@ impl NodeIdentityRef<'_> {
     pub fn same_base_identity(&self, other: &Self) -> bool {
         clean_opt(self.node_name) == clean_opt(other.node_name)
             && clean_opt(self.node_description) == clean_opt(other.node_description)
+            && clean_opt(self.node_nick) == clean_opt(other.node_nick)
             && clean_opt(self.application_name) == clean_opt(other.application_name)
             && clean_opt(self.media_name) == clean_opt(other.media_name)
+            && clean_opt(self.process_binary) == clean_opt(other.process_binary)
+            && clean_opt(self.target_object) == clean_opt(other.target_object)
             && clean_opt(self.media_class) == clean_opt(other.media_class)
     }
 
@@ -76,8 +88,11 @@ impl NodeInfo {
             id: self.id,
             node_name: self.node_name.as_deref(),
             node_description: self.node_description.as_deref(),
+            node_nick: self.node_nick.as_deref(),
             application_name: self.application_name.as_deref(),
             media_name: self.media_name.as_deref(),
+            process_binary: self.process_binary.as_deref(),
+            target_object: self.target_object.as_deref(),
             media_class: self.media_class.as_deref(),
         }
     }
@@ -225,9 +240,15 @@ pub struct NodeSnapshot {
     pub label: String,
     pub node_name: Option<String>,
     pub node_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_nick: Option<String>,
     pub application_name: Option<String>,
     #[serde(default)]
     pub media_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_object: Option<String>,
     pub media_class: Option<String>,
     pub node_latency: Option<String>,
     pub node_rate: Option<String>,
@@ -245,8 +266,11 @@ impl NodeSnapshot {
             id: self.id,
             node_name: self.node_name.as_deref(),
             node_description: self.node_description.as_deref(),
+            node_nick: self.node_nick.as_deref(),
             application_name: self.application_name.as_deref(),
             media_name: self.media_name.as_deref(),
+            process_binary: self.process_binary.as_deref(),
+            target_object: self.target_object.as_deref(),
             media_class: self.media_class.as_deref(),
         }
     }
@@ -442,8 +466,11 @@ impl AudioGraph {
                     label,
                     node_name: node.node_name.clone(),
                     node_description: node.node_description.clone(),
+                    node_nick: node.node_nick.clone(),
                     application_name: node.application_name.clone(),
                     media_name: node.media_name.clone(),
+                    process_binary: node.process_binary.clone(),
+                    target_object: node.target_object.clone(),
                     media_class: node.media_class.clone(),
                     node_latency: node.node_latency.clone(),
                     node_rate: node.node_rate.clone(),
@@ -496,8 +523,11 @@ mod tests {
             id: 10,
             node_name: Some("src".into()),
             node_description: None,
+            node_nick: None,
             application_name: Some("App".into()),
             media_name: None,
+            process_binary: None,
+            target_object: None,
             media_class: Some("Stream/Output/Audio".into()),
             node_latency: Some("128/48000".into()),
             node_rate: Some("1/48000".into()),
@@ -513,8 +543,11 @@ mod tests {
             id: 20,
             node_name: Some("sink".into()),
             node_description: None,
+            node_nick: None,
             application_name: None,
             media_name: None,
+            process_binary: None,
+            target_object: None,
             media_class: Some("Audio/Sink".into()),
             node_latency: None,
             node_rate: None,

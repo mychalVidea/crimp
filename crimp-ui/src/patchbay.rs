@@ -1,14 +1,15 @@
 use crate::client::CrimpClient;
 use crate::layout_store::{
-    SavedLayout, ScrollMode, arr_to_pos, arr_to_vec, compute_stable_keys, load_saved_layout,
-    pos_to_arr, save_layout, vec_to_arr,
+    SavedLayout, ScrollMode, arr_to_pos, arr_to_vec, compute_stable_keys, is_ephemeral_layout_key,
+    load_saved_layout, pos_to_arr, save_layout, vec_to_arr,
 };
 use crate::theme;
-use crimp_proto::config::{AliasRule, Config, DenyRule, NodeMatcher, RouteRule};
+use crimp_proto::config::{AliasRule, Config, DenyRule, NodeMatcher, RouteRule, VirtualSinkRule};
 use crimp_proto::graph::{GraphSnapshot, NodeSnapshot, PortInfo};
 use crimp_proto::ipc::{DefaultDeviceKind, IpcRequest};
 use crimp_proto::rules::{
-    exact_node_matcher_for_identities, matcher_matches_identity_list, node_instance_position,
+    detect_ambiguous_stream_groups, exact_node_matcher_for_identities,
+    matcher_matches_identity_list, node_instance_position,
 };
 use crimp_proto::telemetry::{AudioHealthSnapshot, NodeActivityState, NodeVolumeState};
 use egui::epaint::{CubicBezierShape, PathStroke, Shadow};
@@ -126,13 +127,18 @@ impl PatchbayState {
             let refs: Vec<&NodeSnapshot> = g.nodes.iter().collect();
             let stable_keys = compute_stable_keys(&refs);
             for (node_id, pos) in &self.positions {
-                if let Some(key) = stable_keys.get(node_id) {
+                if let Some(key) = stable_keys.get(node_id)
+                    && !is_ephemeral_layout_key(key)
+                {
                     self.saved
                         .node_positions
                         .insert(key.clone(), pos_to_arr(*pos));
                 }
             }
         }
+        self.saved
+            .node_positions
+            .retain(|k, _| !is_ephemeral_layout_key(k));
         self.saved.pan = vec_to_arr(self.pan);
         self.saved.zoom = self.zoom;
         self.saved.hide_internal_and_midi = self.hide_internal_and_midi;
@@ -495,6 +501,69 @@ impl PatchbayState {
             });
         });
         ui.add_space(6.0);
+
+        let ambiguous_groups = detect_ambiguous_stream_groups(graph);
+        if !ambiguous_groups.is_empty() {
+            let summary = ambiguous_groups
+                .iter()
+                .map(|g| format!("{} ×{}", g.label, g.count))
+                .collect::<Vec<_>>()
+                .join(", ");
+            egui::Frame::new()
+                .fill(Color32::from_rgb(24, 20, 14))
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(245, 158, 11, 95),
+                ))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            theme::HARDWARE_AMBER,
+                            format!("Detekováno více identických streamů ({summary})"),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "— pořadí se může po restartu změnit. Doporučujeme použít virtuální sink nebo stabilní název zařízení.",
+                            )
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                        );
+                        if let Some(cfg) = config {
+                            let has_game =
+                                cfg.virtual_sink.iter().any(|s| s.name == "crimp_stream_game");
+                            let has_voice =
+                                cfg.virtual_sink.iter().any(|s| s.name == "crimp_stream_voice");
+                            let target_bus = if !has_game {
+                                Some(("crimp_stream_game", "Stream-Game"))
+                            } else if !has_voice {
+                                Some(("crimp_stream_voice", "Stream-Voice"))
+                            } else {
+                                None
+                            };
+                            if let Some((sink_name, desc)) = target_bus
+                                && ui
+                                    .small_button(format!("+ Vytvořit virtuální sink ({desc})"))
+                                    .clicked()
+                            {
+                                let mut next = cfg.clone();
+                                next.virtual_sink.push(VirtualSinkRule {
+                                    name: sink_name.to_string(),
+                                    enabled: true,
+                                    description: Some(desc.to_string()),
+                                    media_class: "Audio/Sink".into(),
+                                    channels: 2,
+                                    positions: vec!["FL".into(), "FR".into()],
+                                });
+                                client.send_command(IpcRequest::SaveConfig { config: next });
+                            }
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
 
         let inspector_open = self.selected_node_id.is_some() || self.selected_link_id.is_some();
         if inspector_open {
