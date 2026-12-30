@@ -81,6 +81,7 @@ pub struct PatchbayState {
     pending_auto_arrange: bool,
     layout_dirty_since: Option<Instant>,
     dragging_link: Option<PendingDragLink>,
+    dragging_node: Option<(u32, Vec2)>,
     selected_node_id: Option<u32>,
     selected_link_id: Option<u32>,
     alias_input: String,
@@ -115,6 +116,7 @@ impl Default for PatchbayState {
             pending_auto_arrange: false,
             layout_dirty_since: None,
             dragging_link: None,
+            dragging_node: None,
             selected_node_id: None,
             selected_link_id: None,
             alias_input: String::new(),
@@ -868,7 +870,6 @@ impl PatchbayState {
         let mut mute_btn_rects: Vec<(u32, bool, Rect)> = Vec::new();
         let pointer_pos = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
         let mut dragging_any_node = false;
-        let mut dragged_node_id: Option<u32> = None;
         let mut hovering_any_node = false;
 
         // Kreslení karet uzlů
@@ -942,13 +943,32 @@ impl PatchbayState {
                     self.selected_node_id = Some(node.id);
                     self.selected_link_id = None;
                 }
+                if card_resp.drag_started() {
+                    let pointer_world = pointer_pos
+                        .map(|p| (((p - canvas_rect.min) - self.pan) / self.zoom).to_pos2())
+                        .unwrap_or(world_pos);
+                    self.dragging_node = Some((node.id, pointer_world - world_pos));
+                }
                 if card_resp.dragged() {
                     dragging_any_node = true;
-                    dragged_node_id = Some(node.id);
-                    if let Some(pos) = self.positions.get_mut(&node.id) {
-                        *pos += card_resp.drag_delta() / self.zoom;
-                        self.mark_dirty();
-                    }
+                    let desired = match (pointer_pos, self.dragging_node) {
+                        (Some(p), Some((id, grab_offset))) if id == node.id => {
+                            let pointer_world =
+                                (((p - canvas_rect.min) - self.pan) / self.zoom).to_pos2();
+                            pointer_world - grab_offset
+                        }
+                        _ => world_pos + card_resp.drag_delta() / self.zoom,
+                    };
+                    let snapped = find_nearest_free_position(
+                        desired,
+                        node_width(node),
+                        node_height(node),
+                        node.id,
+                        &self.positions,
+                        visible_nodes,
+                    );
+                    self.positions.insert(node.id, snapped);
+                    self.mark_dirty();
                 } else if card_resp.hovered() {
                     hovering_any_node = true;
                 }
@@ -1175,10 +1195,8 @@ impl PatchbayState {
             }
         }
 
-        if let Some(pinned) = dragged_node_id
-            && resolve_overlaps(&mut self.positions, visible_nodes, Some(pinned))
-        {
-            self.mark_dirty();
+        if !dragging_any_node {
+            self.dragging_node = None;
         }
 
         for &(node_id, currently_muted, badge_rect) in &mute_btn_rects {
@@ -2190,6 +2208,84 @@ fn node_to_matcher(node: &NodeSnapshot) -> NodeMatcher {
     }
 }
 
+fn find_nearest_free_position(
+    desired: Pos2,
+    w: f32,
+    h: f32,
+    moving_id: u32,
+    positions: &HashMap<u32, Pos2>,
+    nodes: &[&NodeSnapshot],
+) -> Pos2 {
+    let mut forbidden: Vec<Rect> = Vec::with_capacity(nodes.len());
+    for &o in nodes {
+        if o.id == moving_id {
+            continue;
+        }
+        let Some(&op) = positions.get(&o.id) else {
+            continue;
+        };
+        forbidden.push(Rect::from_min_max(
+            Pos2::new(op.x - w - TILE_GAP_X, op.y - h - TILE_GAP_Y),
+            Pos2::new(
+                op.x + node_width(o) + TILE_GAP_X,
+                op.y + node_height(o) + TILE_GAP_Y,
+            ),
+        ));
+    }
+
+    let contains_interior = |p: Pos2, f: &Rect| -> bool {
+        p.x > f.min.x + 0.01 && p.x < f.max.x - 0.01 && p.y > f.min.y + 0.01 && p.y < f.max.y - 0.01
+    };
+    let is_free = |p: Pos2| -> bool { forbidden.iter().all(|f| !contains_interior(p, f)) };
+
+    if is_free(desired) {
+        return desired;
+    }
+
+    let mut seeds: Vec<Pos2> = Vec::new();
+    for f in &forbidden {
+        if !contains_interior(desired, f) {
+            continue;
+        }
+        seeds.push(Pos2::new(f.min.x, desired.y));
+        seeds.push(Pos2::new(f.max.x, desired.y));
+        seeds.push(Pos2::new(desired.x, f.min.y));
+        seeds.push(Pos2::new(desired.x, f.max.y));
+        seeds.push(Pos2::new(f.min.x, f.min.y));
+        seeds.push(Pos2::new(f.max.x, f.min.y));
+        seeds.push(Pos2::new(f.min.x, f.max.y));
+        seeds.push(Pos2::new(f.max.x, f.max.y));
+    }
+
+    let mut best: Option<(f32, Pos2)> = None;
+    for mut cand in seeds {
+        for _ in 0..12 {
+            let Some(hit) = forbidden.iter().find(|f| contains_interior(cand, f)) else {
+                break;
+            };
+            let exits = [
+                Pos2::new(hit.min.x, cand.y),
+                Pos2::new(hit.max.x, cand.y),
+                Pos2::new(cand.x, hit.min.y),
+                Pos2::new(cand.x, hit.max.y),
+            ];
+            cand = exits
+                .into_iter()
+                .min_by(|a, b| a.distance_sq(desired).total_cmp(&b.distance_sq(desired)))
+                .unwrap_or(cand);
+        }
+
+        if is_free(cand) {
+            let dist_sq = cand.distance_sq(desired);
+            if best.is_none_or(|(best_d, _)| dist_sq < best_d) {
+                best = Some((dist_sq, cand));
+            }
+        }
+    }
+
+    best.map_or(desired, |(_, p)| p)
+}
+
 fn resolve_overlaps(
     positions: &mut HashMap<u32, Pos2>,
     nodes: &[&NodeSnapshot],
@@ -2698,5 +2794,48 @@ mod tests {
         assert!(pos_mid[&1].x < pos_mid[&5].x && pos_mid[&5].x < pos_mid[&3].x);
         assert!((pos_mid[&5].x - expected_sink_x).abs() < 0.01);
         assert!((pos_mid[&3].x - (expected_sink_x + node_width(&bus) + AUTO_COL_GAP_X)).abs() < 0.01);
+    }
+
+    #[test]
+    fn magnetic_drag_slides_around_obstacles_without_moving_them() {
+        let obs_a = make_node(1, "Stream-Voice", "Audio/Sink", true, 2, 2);
+        let obs_b = make_node(2, "Stream-Game", "Audio/Sink", true, 2, 2);
+        let moving = make_node(3, "Firefox", "Stream/Output/Audio", false, 2, 0);
+        let nodes = [&obs_a, &obs_b, &moving];
+
+        let pos_a = Pos2::new(200.0, 200.0);
+        let pos_b = Pos2::new(200.0, 340.0);
+        let mut positions = HashMap::from([
+            (1, pos_a),
+            (2, pos_b),
+            (3, Pos2::new(200.0, 500.0)),
+        ]);
+
+        // Dragging directly onto obstacle A snaps moving tile cleanly outside A and B
+        let desired_on_a = Pos2::new(210.0, 210.0);
+        let snapped = find_nearest_free_position(
+            desired_on_a,
+            node_width(&moving),
+            node_height(&moving),
+            moving.id,
+            &positions,
+            &nodes,
+        );
+        positions.insert(moving.id, snapped);
+        assert_eq!(positions[&1], pos_a, "Obstacle A must never move");
+        assert_eq!(positions[&2], pos_b, "Obstacle B must never move");
+        assert_no_overlaps(&positions, &nodes);
+
+        // Moving cursor into free space snaps back 1:1 to exact desired cursor spot
+        let desired_free = Pos2::new(620.0, 120.0);
+        let snapped_free = find_nearest_free_position(
+            desired_free,
+            node_width(&moving),
+            node_height(&moving),
+            moving.id,
+            &positions,
+            &nodes,
+        );
+        assert_eq!(snapped_free, desired_free);
     }
 }
