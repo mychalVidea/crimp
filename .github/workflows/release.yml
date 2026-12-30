@@ -45,7 +45,8 @@ jobs:
           SHORT_SHA="${GITHUB_SHA::7}"
           PREV_VER=""
           PREV_COMMIT=""
-          if gh release download latest -R "${{ github.repository }}" -p version.json -O prev-version.json 2>/dev/null; then
+          if gh release download -R "${{ github.repository }}" -p version.json -O prev-version.json 2>/dev/null \
+            || gh release download latest -R "${{ github.repository }}" -p version.json -O prev-version.json 2>/dev/null; then
             PREV_VER="$(python3 -c 'import json; print(json.load(open("prev-version.json")).get("version",""))' 2>/dev/null || true)"
             PREV_COMMIT="$(python3 -c 'import json; print(json.load(open("prev-version.json")).get("commit",""))' 2>/dev/null || true)"
           fi
@@ -150,13 +151,41 @@ jobs:
             version.json
             crimp_*.deb
 
+      - name: Publish versioned release on main commit
+        uses: softprops/action-gh-release@v2
+        if: github.ref == 'refs/heads/main'
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: Crimp v${{ steps.ver.outputs.version }}
+          make_latest: true
+          body: "Automaticky prekompilované vydání verze `v${{ steps.ver.outputs.version }}` z commitu `${{ github.sha }}`."
+          files: |
+            crimp-linux-${{ matrix.arch }}.tar.gz
+            crimp-linux-${{ matrix.arch }}.tar.gz.sha256
+            version.json
+            crimp_*.deb
+
+      - name: Prune stale .deb assets from rolling latest release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release view latest -R "${{ github.repository }}" --json assets -q '.assets[].name' \
+              | grep '^crimp_.*\.deb$' \
+              | while IFS= read -r asset; do
+                  gh release delete-asset latest "$asset" -R "${{ github.repository }}" -y || true
+                done
+          fi
+
       - name: Update rolling latest prepackage on main commit
         uses: softprops/action-gh-release@v2
         if: github.ref == 'refs/heads/main'
         with:
           tag_name: latest
           name: Crimp Latest Prepackage
-          body: "Automatický prekompilovaný balíček z posledního commitu na větvi `main` (${{ github.sha }})."
+          make_latest: false
+          body: "Automatický prekompilovaný balíček z posledního commitu na větvi `main` (`${{ github.sha }}`, verze `v${{ steps.ver.outputs.version }}`)."
           files: |
             crimp-linux-${{ matrix.arch }}.tar.gz
             crimp-linux-${{ matrix.arch }}.tar.gz.sha256

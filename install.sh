@@ -183,12 +183,13 @@ if ! find_libpipewire >/dev/null; then
   warn "V systému nebyla nalezena runtime knihovna libpipewire-0.3.so.0 – nainstalujte prosím PipeWire."
 fi
 
-PREPACKAGE_URL="https://github.com/${REPO}/releases/download/latest/crimp-linux-${ARCH}.tar.gz"
-RELEASE_URL="https://github.com/${REPO}/releases/latest/download/crimp-linux-${ARCH}.tar.gz"
+CACHE_BUST="$(date +%s)"
+RELEASE_URL="https://github.com/${REPO}/releases/latest/download/crimp-linux-${ARCH}.tar.gz?t=${CACHE_BUST}"
+PREPACKAGE_URL="https://github.com/${REPO}/releases/download/latest/crimp-linux-${ARCH}.tar.gz?t=${CACHE_BUST}"
 log "Stahuji předkompilovaný balíček z GitHub Releases..."
 
-if curl -fsSL "${PREPACKAGE_URL}" -o "${TMP_DIR}/crimp-release.tar.gz" 2>/dev/null \
-  || curl -fsSL "${RELEASE_URL}" -o "${TMP_DIR}/crimp-release.tar.gz" 2>/dev/null; then
+if curl -fsSL "${RELEASE_URL}" -o "${TMP_DIR}/crimp-release.tar.gz" 2>/dev/null \
+  || curl -fsSL "${PREPACKAGE_URL}" -o "${TMP_DIR}/crimp-release.tar.gz" 2>/dev/null; then
   tar -xzf "${TMP_DIR}/crimp-release.tar.gz" -C "${TMP_DIR}"
   BUNDLE_DIR="${TMP_DIR}/crimp-linux-${ARCH}"
   if [ -x "${BUNDLE_DIR}/crimp" ] && [ -x "${BUNDLE_DIR}/crimp-ui" ]; then

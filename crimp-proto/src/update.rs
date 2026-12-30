@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CRIMP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CRIMP_BUILD_COMMIT: Option<&str> = option_env!("CRIMP_BUILD_COMMIT");
@@ -64,40 +65,68 @@ pub fn check_for_updates() -> Result<UpdateInfo, String> {
         .unwrap_or_else(|| DEFAULT_REPO.to_string());
 
     let local = read_installed_manifest();
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
 
-    // 1. Primárně kontrolujeme manifest z automatického CI prepackage release (`latest`)
-    let manifest_url = format!("https://github.com/{repo}/releases/download/latest/version.json");
-    if let Ok(output) = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "4",
-            "-H",
-            "Cache-Control: no-cache",
-            "-H",
-            "User-Agent: crimp-updater",
-            &manifest_url,
-        ])
-        .output()
-        && output.status.success()
-        && let Ok(remote) = serde_json::from_slice::<InstalledManifest>(&output.stdout)
-    {
-        let update_available = is_update_needed(
-            &local.version,
-            local.commit.as_deref(),
-            &remote.version,
-            remote.commit.as_deref(),
-        );
+    // 1. Primárně kontrolujeme manifest z nejnovějšího release (`releases/latest/download/version.json`)
+    // s cache-busterem `?t=`, protože Fastly CDN před GitHub Releases ignoruje `Cache-Control: no-cache`.
+    let manifest_urls = [
+        (
+            format!("https://github.com/{repo}/releases/latest/download/version.json?t={now_secs}"),
+            "GitHub Releases",
+            format!("https://github.com/{repo}/releases/latest"),
+        ),
+        (
+            format!("https://github.com/{repo}/releases/download/latest/version.json?t={now_secs}"),
+            "GitHub Prepackage",
+            format!("https://github.com/{repo}/releases/tag/latest"),
+        ),
+    ];
 
-        return Ok(UpdateInfo {
-            current_version: local.version,
-            current_commit: local.commit,
-            latest_version: remote.version,
-            latest_commit: remote.commit,
-            update_available,
-            source_label: "GitHub Prepackage".to_string(),
-            release_url: format!("https://github.com/{repo}/releases/tag/latest"),
-        });
+    for (manifest_url, source_label, fallback_url) in manifest_urls {
+        if let Ok(output) = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "4",
+                "-H",
+                "Cache-Control: no-cache",
+                "-H",
+                "User-Agent: crimp-updater",
+                &manifest_url,
+            ])
+            .output()
+            && output.status.success()
+            && let Ok(remote) = serde_json::from_slice::<InstalledManifest>(&output.stdout)
+        {
+            let update_available = is_update_needed(
+                &local.version,
+                local.commit.as_deref(),
+                &remote.version,
+                remote.commit.as_deref(),
+            );
+            let release_url = if source_label == "GitHub Releases"
+                && !remote.version.trim().is_empty()
+            {
+                format!(
+                    "https://github.com/{repo}/releases/tag/v{}",
+                    remote.version.trim().trim_start_matches('v')
+                )
+            } else {
+                fallback_url
+            };
+
+            return Ok(UpdateInfo {
+                current_version: local.version,
+                current_commit: local.commit,
+                latest_version: remote.version,
+                latest_commit: remote.commit,
+                update_available,
+                source_label: source_label.to_string(),
+                release_url,
+            });
+        }
     }
 
     // 2. Tagovaný release přes GitHub API (`v*`)
