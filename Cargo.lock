@@ -578,8 +578,10 @@ dependencies = [
  "crimp-proto",
  "ctrlc",
  "pipewire",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]

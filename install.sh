@@ -15,9 +15,9 @@ for arg in "$@"; do
     --check|check) ACTION="check" ;;
     --help|-h)
       cat <<'EOF'
-Crimp instalátor (stáhne předkompilovaný balíček z GitHubu nebo sestaví ze zdrojů)
+Crimp installer (downloads prebuilt Linux package from GitHub or builds from source)
 
-Použití:
+Usage:
   curl -fsSL https://raw.githubusercontent.com/mychalVidea/crimp/main/install.sh | bash
   curl -fsSL https://raw.githubusercontent.com/mychalVidea/crimp/main/install.sh | bash -s -- --check
   curl -fsSL https://raw.githubusercontent.com/mychalVidea/crimp/main/install.sh | bash -s -- --uninstall
@@ -60,7 +60,7 @@ source_deps_hint() {
       echo "sudo zypper install pipewire-devel clang pkg-config"
       ;;
     *)
-      echo "Nainstalujte vývojové balíčky libpipewire-0.3, clang, pkg-config a Rust"
+      echo "Install libpipewire-0.3 development headers, clang, pkg-config and Rust"
       ;;
   esac
 }
@@ -83,7 +83,7 @@ find_libpipewire() {
 }
 
 if [ "$ACTION" = "uninstall" ]; then
-  log "Odinstalovávám Crimp..."
+  log "Uninstalling Crimp..."
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --user disable --now crimp.service 2>/dev/null || true
   fi
@@ -98,45 +98,45 @@ if [ "$ACTION" = "uninstall" ]; then
     systemctl --user daemon-reload 2>/dev/null || true
   fi
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "${APP_DIR}" 2>/dev/null || true
-  log "Hotovo. Konfigurace v ~/.config/crimp/rules.toml byla zachována."
+  log "Done. Configuration in ~/.config/crimp/rules.toml was preserved."
   exit 0
 fi
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 if [ "$OS" != "Linux" ]; then
-  err "Crimp podporuje výhradně Linux (PipeWire)."
+  err "Crimp supports Linux (PipeWire) only."
   exit 1
 fi
 
 detect_distro
 
 if [ "$ACTION" = "check" ]; then
-  log "Kontrola kompatibility pro Crimp (bez instalace):"
-  echo "  Distribuce      : ${DISTRO_PRETTY} (id=${DISTRO_ID})"
-  echo "  Architektura    : ${ARCH}"
-  echo "  Display         : ${XDG_SESSION_TYPE:-neznámé} (WAYLAND=${WAYLAND_DISPLAY:-ne}, DISPLAY=${DISPLAY:-ne})"
+  log "Crimp compatibility check (no changes made):"
+  echo "  Distro          : ${DISTRO_PRETTY} (id=${DISTRO_ID})"
+  echo "  Architecture    : ${ARCH}"
+  echo "  Display         : ${XDG_SESSION_TYPE:-unknown} (WAYLAND=${WAYLAND_DISPLAY:-no}, DISPLAY=${DISPLAY:-no})"
   if LPW="$(find_libpipewire)"; then
     echo "  libpipewire-0.3 : OK (${LPW})"
   else
-    echo "  libpipewire-0.3 : CHYBÍ"
+    echo "  libpipewire-0.3 : MISSING"
   fi
   if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "${XDG_RUNTIME_DIR}/pipewire-0" ]; then
     echo "  PipeWire socket : OK (${XDG_RUNTIME_DIR}/pipewire-0)"
   else
-    echo "  PipeWire socket : NEBĚŽÍ / nenalezeno"
+    echo "  PipeWire socket : NOT RUNNING"
   fi
   if command -v wireplumber >/dev/null 2>&1 || pgrep -x wireplumber >/dev/null 2>&1; then
     echo "  WirePlumber     : OK"
   else
-    echo "  WirePlumber     : nedetekován (není nutný, pokud používáte jiný session manager)"
+    echo "  WirePlumber     : not detected (optional)"
   fi
   if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
     echo "  systemd --user  : OK"
   else
-    echo "  systemd --user  : neaktivní"
+    echo "  systemd --user  : inactive"
   fi
-  echo "  Zdrojové deps   : $(source_deps_hint)"
+  echo "  Build deps      : $(source_deps_hint)"
   exit 0
 fi
 
@@ -172,21 +172,21 @@ install_bundle() {
       sleep 0.3
     fi
     systemctl --user restart crimp.service
-    log "Systemd služba crimp.service byla spuštěna/restartována s novou verzí."
+    log "systemd unit crimp.service started/restarted with the new version."
   else
-    warn "systemd --user neběží; daemona můžeš spustit ručně příkazem: ${BIN_DIR}/crimp daemon"
+    warn "systemd --user is not running; start the daemon manually with: ${BIN_DIR}/crimp daemon"
   fi
 }
 
-log "Detekován systém: ${DISTRO_PRETTY} (${ARCH})"
+log "Detected system: ${DISTRO_PRETTY} (${ARCH})"
 if ! find_libpipewire >/dev/null; then
-  warn "V systému nebyla nalezena runtime knihovna libpipewire-0.3.so.0 – nainstalujte prosím PipeWire."
+  warn "Runtime library libpipewire-0.3.so.0 was not found — please install PipeWire."
 fi
 
 CACHE_BUST="$(date +%s)"
 RELEASE_URL="https://github.com/${REPO}/releases/latest/download/crimp-linux-${ARCH}.tar.gz?t=${CACHE_BUST}"
 PREPACKAGE_URL="https://github.com/${REPO}/releases/download/latest/crimp-linux-${ARCH}.tar.gz?t=${CACHE_BUST}"
-log "Stahuji předkompilovaný balíček z GitHub Releases..."
+log "Downloading prebuilt package from GitHub Releases..."
 
 if curl -fsSL "${RELEASE_URL}" -o "${TMP_DIR}/crimp-release.tar.gz" 2>/dev/null \
   || curl -fsSL "${PREPACKAGE_URL}" -o "${TMP_DIR}/crimp-release.tar.gz" 2>/dev/null; then
@@ -196,39 +196,39 @@ if curl -fsSL "${RELEASE_URL}" -o "${TMP_DIR}/crimp-release.tar.gz" 2>/dev/null 
     if "${BUNDLE_DIR}/crimp" --version >/dev/null 2>&1 \
       && "${BUNDLE_DIR}/crimp-ui" --version >/dev/null 2>&1; then
       install_bundle "${BUNDLE_DIR}"
-      log "Crimp byl úspěšně nainstalován z předkompilovaného balíčku."
-      log "Spusť 'crimp doctor' nebo otevři aplikaci 'Crimp' v menu."
+      log "Crimp was installed from the prebuilt package."
+      log "Run 'crimp doctor' or open 'Crimp' from your application menu."
       exit 0
     else
-      warn "Předkompilovaný balíček vyžaduje novější systémové knihovny (glibc 2.39+ / libpipewire); sestavuji ze zdrojů..."
+      warn "Prebuilt package requires newer system libraries (glibc 2.39+ / libpipewire); building from source..."
     fi
   fi
 fi
 
-warn "Předkompilovaný release balíček pro '${ARCH}' nebyl nalezen; sestavuji ze zdrojů z GitHubu..."
+warn "Prebuilt release package for '${ARCH}' not found; building from source..."
 
 if ! command -v cargo >/dev/null 2>&1; then
-  err "Chybí Rust/Cargo. Nainstaluj toolchain přes https://rustup.rs/ nebo počkej na vydání GitHub Release."
+  err "Rust/Cargo is missing. Install via https://rustup.rs/ or wait for a GitHub Release."
   exit 1
 fi
 if ! pkg-config --exists libpipewire-0.3 2>/dev/null || ! command -v clang >/dev/null 2>&1; then
-  err "Chybí vývojové hlavičky libpipewire-0.3 nebo clang."
-  echo "  Doporučený příkaz: $(source_deps_hint)" >&2
+  err "Missing libpipewire-0.3 development headers or clang."
+  echo "  Recommended command: $(source_deps_hint)" >&2
   exit 1
 fi
 
 SRC_TARBALL="https://github.com/${REPO}/archive/refs/heads/main.tar.gz"
-log "Stahuji zdrojový archiv z ${SRC_TARBALL}..."
+log "Downloading source archive from ${SRC_TARBALL}..."
 curl -fsSL "${SRC_TARBALL}" -o "${TMP_DIR}/src.tar.gz"
 tar -xzf "${TMP_DIR}/src.tar.gz" -C "${TMP_DIR}"
 
 SRC_DIR="$(find "${TMP_DIR}" -maxdepth 1 -type d -name 'crimp-*' | head -n 1)"
 if [ -z "${SRC_DIR}" ] || [ ! -f "${SRC_DIR}/Cargo.toml" ]; then
-  err "Nepodařilo se rozbalit zdrojový repozitář."
+  err "Failed to extract source repository."
   exit 1
 fi
 
-log "Kompiluji crimp & crimp-ui (--release --workspace)..."
+log "Building crimp & crimp-ui (--release --workspace)..."
 cargo build --release --workspace --manifest-path "${SRC_DIR}/Cargo.toml"
 
 STAGE="${TMP_DIR}/stage"
@@ -240,4 +240,4 @@ install -Dm644 "${SRC_DIR}/contrib/crimp.desktop" "${STAGE}/contrib/crimp.deskto
 install -Dm644 "${SRC_DIR}/contrib/crimp.service" "${STAGE}/contrib/crimp.service"
 
 install_bundle "${STAGE}"
-log "Crimp byl úspěšně sestaven a nainstalován! Spusť 'crimp doctor' nebo otevři aplikaci 'Crimp' v menu."
+log "Crimp built and installed! Run 'crimp doctor' or open 'Crimp' from your application menu."

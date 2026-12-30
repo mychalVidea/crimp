@@ -40,7 +40,7 @@ pub fn probe_autostart() -> AutostartState {
 /// - `crimp-tray.desktop` spustí jen tichou tray ikonu (`--tray`) bez otevírání GUI okna.
 pub fn set_autostart(enable: bool) -> Result<String, String> {
     let desktop_path = tray_autostart_desktop_path()
-        .ok_or_else(|| "Nelze určit cestu k ~/.config/autostart".to_string())?;
+        .ok_or_else(|| "Could not determine path to ~/.config/autostart".to_string())?;
 
     if enable {
         let raw_exe = crimp_proto::update::resolve_live_binary("crimp-ui")
@@ -53,7 +53,7 @@ pub fn set_autostart(enable: bool) -> Result<String, String> {
         };
 
         if let Some(parent) = desktop_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Chyba vytvoření autostartu: {e}"))?;
+            fs::create_dir_all(parent).map_err(|e| format!("Failed to create autostart directory: {e}"))?;
         }
 
         let content = format!(
@@ -61,38 +61,38 @@ pub fn set_autostart(enable: bool) -> Result<String, String> {
             Type=Application\n\
             Version=1.0\n\
             Name=Crimp Tray\n\
-            Comment=Tichá ikona Crimpu v oznamovací oblasti (bez otevření okna při startu)\n\
+            Comment=Quiet Crimp tray icon (starts without opening the GUI window)\n\
             Exec={ui_exe} --tray\n\
             Icon=crimp\n\
             Terminal=false\n\
             X-GNOME-Autostart-enabled=true\n"
         );
         fs::write(&desktop_path, content)
-            .map_err(|e| format!("Nelze zapsat autostart soubor: {e}"))?;
+            .map_err(|e| format!("Failed to write autostart file: {e}"))?;
 
         let status = Command::new("systemctl")
             .args(["--user", "enable", "--now", "crimp.service"])
             .output()
-            .map_err(|e| format!("Nelze spustit systemctl: {e}"))?;
+            .map_err(|e| format!("Failed to run systemctl: {e}"))?;
 
         if !status.status.success() {
             let err = String::from_utf8_lossy(&status.stderr);
             return Err(format!(
-                "Tray autostart přidán, ale systemd služba selhala: {}",
+                "Tray autostart added, but systemd service failed: {}",
                 err.trim()
             ));
         }
 
-        Ok("Start s PC zapnut: pravidla i PipeWire limity se načtou na pozadí a v liště bude jen tray ikona (okno se samo neotevře).".into())
+        Ok("Autostart enabled: rules and PipeWire limits load in the background with a quiet tray icon (window stays closed on login).".into())
     } else {
         if desktop_path.exists() {
             fs::remove_file(&desktop_path)
-                .map_err(|e| format!("Nelze odstranit autostart soubor: {e}"))?;
+                .map_err(|e| format!("Failed to remove autostart file: {e}"))?;
         }
         let _ = Command::new("systemctl")
             .args(["--user", "disable", "crimp.service"])
             .output();
 
-        Ok("Automatické spuštění při startu PC vypnuto.".into())
+        Ok("Autostart disabled.".into())
     }
 }

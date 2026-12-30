@@ -42,14 +42,14 @@ impl RulesViewState {
         client: &CrimpClient,
     ) {
         ScrollArea::vertical().show(ui, |ui| {
-            // 0a. Scény / Presety (1-klik přepínání v UI i v systémové liště)
+            // 0a. Scenes / Presets
             if let Some(cfg) = config {
                 theme::wide_card(ui, |ui| {
-                    theme::section_label(ui, "Scény / Presety (1-klik přepínání i z tray ikony)");
+                    theme::section_label(ui, "Scenes & Presets");
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(
-                            "Ulož aktuální konfiguraci (DSP, routy, blokace, výchozí zařízení) jako pojmenovanou scénu. Objeví se i v horní liště a pravém kliku na tray ikonu.",
+                            "Save the current config (DSP, routes, denies, defaults) as a named scene accessible from the top bar and tray menu.",
                         )
                         .size(12.0)
                         .color(theme::TEXT_MUTED),
@@ -59,9 +59,9 @@ impl RulesViewState {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.new_scene_name)
                                 .desired_width(210.0)
-                                .hint_text("Název scény (např. Stream / OBS)"),
+                                .hint_text("Scene name (e.g. Stream / OBS)"),
                         );
-                        if ui.button("Uložit aktuální jako scénu").clicked() {
+                        if ui.button("Save current as scene").clicked() {
                             let name = self.new_scene_name.trim().to_string();
                             if !name.is_empty() {
                                 client.save_scene(name, cfg.clone());
@@ -77,7 +77,7 @@ impl RulesViewState {
                             if ui
                                 .button(format!("+ {}", preset.display_name()))
                                 .on_hover_text(
-                                    "Vytvoří startovací scénu z tvých aktuálních pravidel s přednastaveným DSP",
+                                    "Create a starter scene from your current rules with preset DSP values",
                                 )
                                 .clicked()
                             {
@@ -110,10 +110,10 @@ impl RulesViewState {
                                     .size(11.5)
                                     .color(theme::TEXT_MUTED),
                                 );
-                                if ui.selectable_label(is_active, "Aktivovat").clicked() {
+                                if ui.selectable_label(is_active, "Activate").clicked() {
                                     client.apply_scene(scene.id.clone());
                                 }
-                                if ui.small_button("Smazat").clicked() {
+                                if ui.small_button("Delete").clicked() {
                                     client.delete_scene(scene.id.clone());
                                 }
                             });
@@ -123,33 +123,40 @@ impl RulesViewState {
                 ui.add_space(10.0);
             }
 
-            // 0b. Automatická detekce PipeWire hardwaru
+            // 0b. Hardware Auto-Detect
             if let (Some(g), Some(cfg)) = (graph, config) {
                 let topo = analyze_topology(g);
                 theme::wide_card(ui, |ui| {
-                    theme::section_label(ui, "Automatická detekce audio hardwaru");
+                    theme::section_label(ui, "Hardware Auto-Detect");
                     ui.add_space(6.0);
-                    Grid::new("auto_detect_grid").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
-                        ui.label(egui::RichText::new("Doporučený výstup:").color(theme::TEXT_MUTED));
-                        ui.label(
-                            topo.preferred_sink
-                                .as_ref()
-                                .map_or_else(|| "-".to_string(), |d| format!("{} ({})", d.label, d.reason)),
-                        );
-                        ui.end_row();
-                        ui.label(egui::RichText::new("Detekovaný mikrofon:").color(theme::TEXT_MUTED));
-                        ui.label(
-                            topo.preferred_mic
-                                .as_ref()
-                                .map_or_else(|| "-".to_string(), |d| format!("{} ({})", d.label, d.reason)),
-                        );
-                        ui.end_row();
-                        ui.label(egui::RichText::new("HDMI monitory:").color(theme::TEXT_MUTED));
-                        ui.label(format!("{} detekováno", topo.hdmi_monitors.len()));
-                        ui.end_row();
-                    });
+                    Grid::new("auto_detect_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Preferred output:").color(theme::TEXT_MUTED),
+                            );
+                            ui.label(topo.preferred_sink.as_ref().map_or_else(
+                                || "-".to_string(),
+                                |d| format!("{} ({})", d.label, d.reason),
+                            ));
+                            ui.end_row();
+                            ui.label(
+                                egui::RichText::new("Detected mic:").color(theme::TEXT_MUTED),
+                            );
+                            ui.label(topo.preferred_mic.as_ref().map_or_else(
+                                || "-".to_string(),
+                                |d| format!("{} ({})", d.label, d.reason),
+                            ));
+                            ui.end_row();
+                            ui.label(
+                                egui::RichText::new("HDMI monitors:").color(theme::TEXT_MUTED),
+                            );
+                            ui.label(format!("{} detected", topo.hdmi_monitors.len()));
+                            ui.end_row();
+                        });
                     ui.add_space(6.0);
-                    if ui.button("Aplikovat doporučená pravidla (Auto-Detect)").clicked() {
+                    if ui.button("Apply Suggested Rules").clicked() {
                         let mut next = cfg.clone();
                         let added = apply_suggested_rules(&mut next, &topo);
                         if added > 0 {
@@ -160,9 +167,9 @@ impl RulesViewState {
                 ui.add_space(10.0);
             }
 
-            // 1. Nový virtuální sink
+            // 1. Virtual Audio Bus (Null Sink)
             theme::wide_card(ui, |ui| {
-                theme::section_label(ui, "Přidat Virtuální Audio Sběrnici (Null Sink)");
+                theme::section_label(ui, "Virtual Audio Bus (Null Sink)");
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
@@ -173,10 +180,10 @@ impl RulesViewState {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_sink_desc)
                             .desired_width(190.0)
-                            .hint_text("Popis (např. Game Bus)"),
+                            .hint_text("Description (e.g. Game Bus)"),
                     );
                     ui.checkbox(&mut self.new_sink_stereo, "Stereo (FL/FR)");
-                    if ui.button("Vytvořit & Uložit").clicked()
+                    if ui.button("Create & Save").clicked()
                         && let Some(cfg) = config
                     {
                         let name = self.new_sink_name.trim().to_string();
@@ -213,7 +220,7 @@ impl RulesViewState {
                                     egui::Button::new(format!("+ {preset_desc}")),
                                 )
                                 .on_hover_text(
-                                    "Vytvoří pojmenovanou stereo sběrnici pro oddělení OBS / her / hlasu bez závislosti na pořadí spuštění",
+                                    "Create a named stereo bus to isolate OBS, games, and voice without relying on startup order",
                                 )
                                 .clicked()
                             {
@@ -235,16 +242,16 @@ impl RulesViewState {
 
             ui.add_space(10.0);
 
-            // 2. Pravidla z rules.toml
+            // 2. Active Rules (rules.toml)
             if let Some(cfg) = config {
                 theme::wide_card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        theme::section_label(ui, "Aktivní Pravidla v rules.toml");
+                        theme::section_label(ui, "Active Rules (rules.toml)");
                         ui.add_space(8.0);
                         if ui
-                            .button("Vyčistit stará / duplicitní pravidla")
+                            .button("Clean stale / duplicate rules")
                             .on_hover_text(
-                                "Odstraní přesné duplicity, vypnutá automatická pravidla (Spojeno:/Odpojeno:) a pravidla na neexistující odpojená HW zařízení.",
+                                "Removes exact duplicates, disabled auto-generated rules (Spojeno:/Odpojeno:), and rules targeting missing hardware devices.",
                             )
                             .clicked()
                         {
@@ -261,13 +268,13 @@ impl RulesViewState {
                             if summary.total_removed() > 0 {
                                 client.send_command(IpcRequest::SaveConfig { config: next });
                                 self.last_cleanup_note = Some(format!(
-                                    "Vyčištěno: {} duplicit, {} vypnutých auto, {} starých HW pravidel.",
+                                    "Removed {} duplicates, {} disabled auto, {} stale HW rules.",
                                     summary.removed_duplicate_routes + summary.removed_duplicate_denies,
                                     summary.removed_disabled_auto_rules,
                                     summary.removed_stale_hardware_rules
                                 ));
                             } else {
-                                self.last_cleanup_note = Some("Pravidla jsou čistá.".to_string());
+                                self.last_cleanup_note = Some("Rules are already clean.".to_string());
                             }
                         }
                         if let Some(note) = &self.last_cleanup_note {
@@ -286,8 +293,10 @@ impl RulesViewState {
                         && cfg.dsp_profile.is_empty()
                     {
                         ui.label(
-                            egui::RichText::new("Konfigurace neobsahuje žádná vlastní pravidla. Můžeš je přidat zde nebo kliknutím na kabely v Patchbayi.")
-                                .color(theme::TEXT_MUTED),
+                            egui::RichText::new(
+                                "No custom rules configured yet. Add them here or by wiring/removing cables in Patchbay.",
+                            )
+                            .color(theme::TEXT_MUTED),
                         );
                     }
 
@@ -301,7 +310,7 @@ impl RulesViewState {
                                 egui::RichText::new(format!("({} ch)", sink.channels))
                                     .color(theme::TEXT_MUTED),
                             );
-                            if ui.small_button("Odebrat").clicked() {
+                            if ui.small_button("Remove").clicked() {
                                 let mut next = cfg.clone();
                                 next.virtual_sink.remove(idx);
                                 edited = Some(next);
@@ -319,17 +328,17 @@ impl RulesViewState {
                                 edited = Some(next);
                             }
                             if is_asymmetric_instance_rule(&rule.source, &rule.target) {
-                                ui.colored_label(theme::HARDWARE_AMBER, "asymetrické")
+                                ui.colored_label(theme::HARDWARE_AMBER, "asymmetric")
                                     .on_hover_text(
-                                        "Jedna strana pravidla používá `instance = N` a druhá ne — mohou se chytat i jiné streamy téže aplikace. Doporučujeme `media_name` nebo virtuální sink.",
+                                        "One side uses `instance = N` and the other does not — this may match other streams of the same app. Prefer `media_name` or a virtual sink.",
                                     );
                             } else if rule.source.instance.is_some() || rule.target.instance.is_some() {
                                 ui.colored_label(theme::HARDWARE_AMBER, "instance")
                                     .on_hover_text(
-                                        "Pravidlo závisí na pořadí spuštění (`instance = N`). Po restartu se může prohodit; doporučujeme `media_name` nebo virtuální sink.",
+                                        "Rule depends on startup order (`instance = N`). Order may swap after restart; prefer `media_name` or a virtual sink.",
                                     );
                             }
-                            if ui.small_button("Smazat").clicked() {
+                            if ui.small_button("Delete").clicked() {
                                 let mut next = cfg.clone();
                                 next.deny.remove(idx);
                                 edited = Some(next);
@@ -347,17 +356,17 @@ impl RulesViewState {
                                 edited = Some(next);
                             }
                             if is_asymmetric_instance_rule(&rule.source, &rule.target) {
-                                ui.colored_label(theme::HARDWARE_AMBER, "asymetrické")
+                                ui.colored_label(theme::HARDWARE_AMBER, "asymmetric")
                                     .on_hover_text(
-                                        "Jedna strana pravidla používá `instance = N` a druhá ne — mohou se chytat i jiné streamy téže aplikace. Doporučujeme `media_name` nebo virtuální sink.",
+                                        "One side uses `instance = N` and the other does not — this may match other streams of the same app. Prefer `media_name` or a virtual sink.",
                                     );
                             } else if rule.source.instance.is_some() || rule.target.instance.is_some() {
                                 ui.colored_label(theme::HARDWARE_AMBER, "instance")
                                     .on_hover_text(
-                                        "Pravidlo závisí na pořadí spuštění (`instance = N`). Po restartu se může prohodit; doporučujeme `media_name` nebo virtuální sink.",
+                                        "Rule depends on startup order (`instance = N`). Order may swap after restart; prefer `media_name` or a virtual sink.",
                                     );
                             }
-                            if ui.small_button("Smazat").clicked() {
+                            if ui.small_button("Delete").clicked() {
                                 let mut next = cfg.clone();
                                 next.route.remove(idx);
                                 edited = Some(next);
@@ -383,7 +392,7 @@ impl RulesViewState {
                                 next.dsp_profile[idx].enabled = on;
                                 edited = Some(next);
                             }
-                            if ui.small_button("Smazat").clicked() {
+                            if ui.small_button("Delete").clicked() {
                                 let mut next = cfg.clone();
                                 next.dsp_profile.remove(idx);
                                 edited = Some(next);
@@ -408,7 +417,7 @@ impl RulesViewState {
                                 target_desc.push_str(&format!(" · #{}", inst + 1));
                             }
                             ui.label(format!("{}  <-  {target_desc}", alias.display_name));
-                            if ui.small_button("Smazat").clicked() {
+                            if ui.small_button("Delete").clicked() {
                                 let mut next = cfg.clone();
                                 next.alias.remove(idx);
                                 edited = Some(next);
@@ -423,13 +432,13 @@ impl RulesViewState {
                 ui.add_space(10.0);
             }
 
-            // 3. Historie zablokovaných WirePlumber auto-linků
+            // 3. Blocked Auto-Links History
             theme::wide_card(ui, |ui| {
-                theme::section_label(ui, "Historie Zablokovaných Auto-Linků");
+                theme::section_label(ui, "Blocked Auto-Links History");
                 ui.add_space(6.0);
                 if denied_history.is_empty() {
                     ui.label(
-                        egui::RichText::new("Zatím nebyly zachyceny žádné blokované linky.")
+                        egui::RichText::new("No blocked links recorded yet.")
                             .color(theme::TEXT_MUTED),
                     );
                 } else {

@@ -23,6 +23,10 @@ const PORT_PIN_RADIUS: f32 = 5.4;
 const ZOOM_MIN: f32 = 0.35;
 const ZOOM_MAX: f32 = 2.0;
 const MAX_UNDO_HISTORY: usize = 40;
+const TILE_GAP_X: f32 = 24.0;
+const TILE_GAP_Y: f32 = 20.0;
+const AUTO_COL_GAP_X: f32 = 140.0;
+const AUTO_ROW_GAP_Y: f32 = 24.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragOrigin {
@@ -74,6 +78,7 @@ pub struct PatchbayState {
     stereo_link_mode: bool,
     last_wheel_was_point: bool,
     pending_zoom_step: Option<f32>,
+    pending_auto_arrange: bool,
     layout_dirty_since: Option<Instant>,
     dragging_link: Option<PendingDragLink>,
     selected_node_id: Option<u32>,
@@ -107,6 +112,7 @@ impl Default for PatchbayState {
             stereo_link_mode,
             last_wheel_was_point: true,
             pending_zoom_step: None,
+            pending_auto_arrange: false,
             layout_dirty_since: None,
             dragging_link: None,
             selected_node_id: None,
@@ -196,7 +202,7 @@ impl PatchbayState {
             });
         }
         apply_undo_link_ops(&entry.undo_links, graph, client);
-        client.push_feedback(false, format!("Vráceno zpět: {}", entry.label));
+        client.push_feedback(false, format!("Undone: {}", entry.label));
         self.redo_stack.push(entry);
     }
 
@@ -210,7 +216,7 @@ impl PatchbayState {
             });
         }
         apply_undo_link_ops(&entry.redo_links, graph, client);
-        client.push_feedback(false, format!("Znovu provedeno: {}", entry.label));
+        client.push_feedback(false, format!("Redone: {}", entry.label));
         self.undo_stack.push(entry);
     }
 
@@ -223,7 +229,7 @@ impl PatchbayState {
     ) {
         if let Some(link) = graph.links.iter().find(|l| l.id == link_id) {
             self.push_undo(UndoEntry {
-                label: format!("Odpojení {} -> {}", link.output_label, link.input_label),
+                label: format!("Disconnect {} -> {}", link.output_label, link.input_label),
                 prev_config: self.persist_topology.then(|| config.cloned()).flatten(),
                 next_config: None,
                 undo_links: vec![UndoLinkOp::Create {
@@ -300,7 +306,7 @@ impl PatchbayState {
         let Some(graph) = graph else {
             ui.centered_and_justified(|ui| {
                 ui.label(
-                    egui::RichText::new("Čekám na PipeWire audio graf (spusťte Crimp daemon).")
+                    egui::RichText::new("Waiting for PipeWire audio graph (start the Crimp daemon).")
                         .color(theme::TEXT_MUTED)
                         .size(14.0),
                 );
@@ -357,6 +363,14 @@ impl PatchbayState {
                 self.needs_fit = true;
                 self.mark_dirty();
             }
+            if ui.input(|i| {
+                !i.modifiers.ctrl
+                    && !i.modifiers.command
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::A)
+            }) {
+                self.pending_auto_arrange = true;
+            }
             if ui.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
                 self.pending_zoom_step = Some(1.16);
             }
@@ -370,29 +384,26 @@ impl PatchbayState {
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter_query)
                     .desired_width(185.0)
-                    .hint_text("Hledat uzel / aplikaci..."),
+                    .hint_text("Search node / app..."),
             );
             if !self.filter_query.is_empty()
                 && ui
                     .small_button("×")
-                    .on_hover_text("Vyčistit vyhledávání")
+                    .on_hover_text("Clear search")
                     .clicked()
             {
                 self.filter_query.clear();
             }
             if ui
-                .button("Auto-layout")
-                .on_hover_text("Vyresetuje uložené pozice a znovu srovná uzly do sloupců")
+                .button("Auto-arrange")
+                .on_hover_text("Cleanly arrange all nodes by signal flow with zero overlap (shortcut: A)")
                 .clicked()
             {
-                self.positions.clear();
-                self.saved.node_positions.clear();
-                self.needs_fit = true;
-                self.mark_dirty();
+                self.pending_auto_arrange = true;
             }
             if ui
-                .button("Vycentrovat")
-                .on_hover_text("Přizpůsobí pohled tak, aby byly vidět všechny uzly (zkratka: F nebo dvojklik na plátno)")
+                .button("Fit")
+                .on_hover_text("Center and fit all nodes in view (shortcut: F or double-click canvas)")
                 .clicked()
             {
                 self.needs_fit = true;
@@ -401,19 +412,19 @@ impl PatchbayState {
             if ui
                 .checkbox(
                     &mut self.hide_internal_and_midi,
-                    "Jen Audio",
+                    "Audio only",
                 )
                 .on_hover_text(
-                    "Skryje interní PipeWire drivery a prázdné MIDI mosty pro přehlednější graf",
+                    "Hide internal PipeWire drivers and empty MIDI bridges",
                 )
                 .changed()
             {
                 self.mark_dirty();
             }
             if ui
-                .checkbox(&mut self.persist_topology, "Pamatovat odpojení")
+                .checkbox(&mut self.persist_topology, "Remember links")
                 .on_hover_text(
-                    "Když je zapnuto, každé rozpojení drátu uloží trvalé [[deny]] pravidlo (WirePlumber ho po restartu PC ani aplikací znovu nepřipojí) a každé zapojení uloží neexkluzivní [[route]] do rules.toml.",
+                    "When enabled, disconnecting a wire saves a persistent [[deny]] rule and connecting saves a non-exclusive [[route]] rule in rules.toml.",
                 )
                 .changed()
             {
@@ -422,7 +433,7 @@ impl PatchbayState {
             if ui
                 .selectable_label(self.stereo_link_mode, "Stereo L+R")
                 .on_hover_text(
-                    "Když je zapnuto (nebo držíš Shift při tahání kabelu), jedním tahem propojíš celý stereo pár (FL->FL + FR->FR) najednou.",
+                    "When enabled (or holding Shift while dragging), connect the full stereo pair (FL->FL + FR->FR) in one action.",
                 )
                 .clicked()
             {
@@ -432,9 +443,9 @@ impl PatchbayState {
             let undo_tip = self
                 .undo_stack
                 .last()
-                .map_or_else(|| "Nic k vrácení (Ctrl+Z)".into(), |e| format!("Zpět (Ctrl+Z): {}", e.label));
+                .map_or_else(|| "Nothing to undo (Ctrl+Z)".into(), |e| format!("Undo (Ctrl+Z): {}", e.label));
             if ui
-                .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Zpět"))
+                .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
                 .on_hover_text(undo_tip)
                 .clicked()
             {
@@ -443,9 +454,9 @@ impl PatchbayState {
             let redo_tip = self
                 .redo_stack
                 .last()
-                .map_or_else(|| "Nic k obnovení (Ctrl+Y)".into(), |e| format!("Znovu (Ctrl+Y): {}", e.label));
+                .map_or_else(|| "Nothing to redo (Ctrl+Y)".into(), |e| format!("Redo (Ctrl+Y): {}", e.label));
             if ui
-                .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Znovu"))
+                .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo"))
                 .on_hover_text(redo_tip)
                 .clicked()
             {
@@ -454,7 +465,7 @@ impl PatchbayState {
             if ui
                 .button(self.scroll_mode.label())
                 .on_hover_text(
-                    "Kliknutím přepneš chování kolečka / touchpadu:\n• Auto: 2 prsty na touchpadu posouvají do všech stran, Ctrl + 2 prsty nebo kolečko myši zoomuje\n• Posun: každý scroll posouvá (zoom přes Ctrl + scroll)\n• Zoom: vertikální scroll zoomuje (posun přes Shift + scroll)",
+                    "Click to cycle mouse wheel / touchpad behavior:\n• Auto: 2-finger touchpad pans, Ctrl+scroll or wheel zooms\n• Pan: scroll pans (Ctrl+scroll zooms)\n• Zoom: vertical scroll zooms (Shift+scroll pans)",
                 )
                 .clicked()
             {
@@ -465,7 +476,7 @@ impl PatchbayState {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(egui::Button::new("+").min_size(egui::vec2(26.0, 22.0)))
-                    .on_hover_text("Přiblížit (+ nebo Ctrl + 2 prsty)")
+                    .on_hover_text("Zoom in (+ or Ctrl+scroll)")
                     .clicked()
                 {
                     self.pending_zoom_step = Some(1.16);
@@ -475,7 +486,7 @@ impl PatchbayState {
                         egui::Button::new(format!("{:.0}%", self.zoom * 100.0))
                             .min_size(egui::vec2(46.0, 22.0)),
                     )
-                    .on_hover_text("Kliknutím vycentruješ a přizpůsobíš graf na okno (F / 0)")
+                    .on_hover_text("Click to fit graph to window (F / 0)")
                     .clicked()
                 {
                     self.needs_fit = true;
@@ -483,7 +494,7 @@ impl PatchbayState {
                 }
                 if ui
                     .add(egui::Button::new("−").min_size(egui::vec2(26.0, 22.0)))
-                    .on_hover_text("Oddálit (- nebo Ctrl + 2 prsty)")
+                    .on_hover_text("Zoom out (- or Ctrl+scroll)")
                     .clicked()
                 {
                     self.pending_zoom_step = Some(1.0 / 1.16);
@@ -491,7 +502,7 @@ impl PatchbayState {
                 theme::spec_divider(ui);
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} uzlů  ·  {} linků",
+                        "{} nodes  ·  {} links",
                         graph.nodes.len(),
                         graph.links.len(),
                     ))
@@ -522,11 +533,11 @@ impl PatchbayState {
                     ui.horizontal_wrapped(|ui| {
                         ui.colored_label(
                             theme::HARDWARE_AMBER,
-                            format!("Detekováno více identických streamů ({summary})"),
+                            format!("Multiple identical streams detected ({summary})"),
                         );
                         ui.label(
                             egui::RichText::new(
-                                "— pořadí se může po restartu změnit. Doporučujeme použít virtuální sink nebo stabilní název zařízení.",
+                                "— order may swap after restart. Use a virtual sink or stable device name.",
                             )
                             .size(12.0)
                             .color(theme::TEXT_MUTED),
@@ -545,7 +556,7 @@ impl PatchbayState {
                             };
                             if let Some((sink_name, desc)) = target_bus
                                 && ui
-                                    .small_button(format!("+ Vytvořit virtuální sink ({desc})"))
+                                    .small_button(format!("+ Create virtual sink ({desc})"))
                                     .clicked()
                             {
                                 let mut next = cfg.clone();
@@ -593,6 +604,14 @@ impl PatchbayState {
             .filter(|node| self.matches_filter(node))
             .collect();
 
+        if self.pending_auto_arrange {
+            self.pending_auto_arrange = false;
+            self.positions = compute_auto_layout(graph, &visible_nodes);
+            self.saved.node_positions.clear();
+            self.needs_fit = true;
+            self.mark_dirty();
+        }
+
         self.ensure_layout(graph, &visible_nodes);
 
         egui::CentralPanel::default()
@@ -635,10 +654,20 @@ impl PatchbayState {
     }
 
     fn ensure_layout(&mut self, graph: &GraphSnapshot, visible_nodes: &[&NodeSnapshot]) {
+        if visible_nodes.is_empty() {
+            return;
+        }
+
+        if self.positions.is_empty() && self.saved.node_positions.is_empty() {
+            self.positions = compute_auto_layout(graph, visible_nodes);
+            self.mark_dirty();
+            return;
+        }
+
         let all_refs: Vec<&NodeSnapshot> = graph.nodes.iter().collect();
         let stable_keys = compute_stable_keys(&all_refs);
 
-        // Nejprve doplníme pozice ze SavedLayout pro nově připojené / probuzené uzly.
+        // Restore saved positions for newly connected / woken nodes first.
         for &node in visible_nodes {
             if self.positions.contains_key(&node.id) {
                 continue;
@@ -650,29 +679,63 @@ impl PatchbayState {
             }
         }
 
-        // Pro zbylé (zcela nové) uzly najdeme volné místo pod stávajícími uzly v příslušném sloupci.
-        let mut col_max_y = [0.0f32; 3];
+        // Determine preferred X coordinate per column from existing positioned nodes if present.
+        let mut col_x_sum = [0.0f32; 3];
+        let mut col_count = [0usize; 3];
         for &node in visible_nodes {
             if let Some(pos) = self.positions.get(&node.id) {
                 let col = classify_column(node);
-                col_max_y[col] = col_max_y[col].max(pos.y + node_height(node) + 32.0);
+                col_x_sum[col] += pos.x;
+                col_count[col] += 1;
             }
         }
+        let col_target_x = [
+            if col_count[0] > 0 {
+                col_x_sum[0] / col_count[0] as f32
+            } else {
+                0.0
+            },
+            if col_count[1] > 0 {
+                col_x_sum[1] / col_count[1] as f32
+            } else {
+                390.0
+            },
+            if col_count[2] > 0 {
+                col_x_sum[2] / col_count[2] as f32
+            } else {
+                780.0
+            },
+        ];
 
+        // Place remaining brand-new nodes at the lowest non-overlapping Y in their column band.
         let mut placed_new = false;
         for &node in visible_nodes {
             if self.positions.contains_key(&node.id) {
                 continue;
             }
             let col = classify_column(node);
-            let x = col as f32 * 390.0;
-            let y = col_max_y[col];
+            let x = col_target_x[col];
+            let w = node_width(node);
+            let mut y = 0.0f32;
+            for &other in visible_nodes {
+                if other.id == node.id {
+                    continue;
+                }
+                if let Some(&opos) = self.positions.get(&other.id) {
+                    let ow = node_width(other);
+                    let oh = node_height(other);
+                    let horiz_overlap =
+                        opos.x < x + w + TILE_GAP_X && opos.x + ow + TILE_GAP_X > x;
+                    if horiz_overlap {
+                        y = y.max(opos.y + oh + TILE_GAP_Y);
+                    }
+                }
+            }
             self.positions.insert(node.id, Pos2::new(x, y));
-            col_max_y[col] += node_height(node) + 32.0;
             placed_new = true;
         }
 
-        if placed_new {
+        if resolve_overlaps(&mut self.positions, visible_nodes, None) || placed_new {
             self.mark_dirty();
         }
     }
@@ -805,6 +868,7 @@ impl PatchbayState {
         let mut mute_btn_rects: Vec<(u32, bool, Rect)> = Vec::new();
         let pointer_pos = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
         let mut dragging_any_node = false;
+        let mut dragged_node_id: Option<u32> = None;
         let mut hovering_any_node = false;
 
         // Kreslení karet uzlů
@@ -880,6 +944,7 @@ impl PatchbayState {
                 }
                 if card_resp.dragged() {
                     dragging_any_node = true;
+                    dragged_node_id = Some(node.id);
                     if let Some(pos) = self.positions.get_mut(&node.id) {
                         *pos += card_resp.drag_delta() / self.zoom;
                         self.mark_dirty();
@@ -1110,6 +1175,12 @@ impl PatchbayState {
             }
         }
 
+        if let Some(pinned) = dragged_node_id
+            && resolve_overlaps(&mut self.positions, visible_nodes, Some(pinned))
+        {
+            self.mark_dirty();
+        }
+
         for &(node_id, currently_muted, badge_rect) in &mute_btn_rects {
             let resp = ui.interact(
                 badge_rect,
@@ -1290,7 +1361,7 @@ impl PatchbayState {
                         .strong(),
                     );
                     ui.label(
-                        egui::RichText::new("Pravý klik nebo Delete: odpojit")
+                        egui::RichText::new("Right-click or Delete: disconnect")
                             .size(11.0)
                             .color(theme::TEXT_MUTED),
                     );
@@ -1445,7 +1516,7 @@ impl PatchbayState {
                     }
                 } else {
                     self.record_and_create_links(
-                        format!("Propojení #{output_node_id} -> #{input_node_id}"),
+                        format!("Connect #{output_node_id} -> #{input_node_id}"),
                         &[(output_node_id, output_port_id, input_node_id, input_port_id)],
                         config,
                         client,
@@ -1469,11 +1540,11 @@ impl PatchbayState {
                         && hit.expand2(snap_pad).contains(ptr)
                 });
                 if same_node {
-                    client.push_feedback(true, "Nelze propojit uzel sám se sebou.");
+                    client.push_feedback(true, "Cannot connect a node to itself.");
                 } else if same_direction {
                     client.push_feedback(
                         true,
-                        "Propojit lze jen zelený výstup (Output) s modrým vstupem (Input).",
+                        "Only a green Output port can connect to a blue Input port.",
                     );
                 }
             }
@@ -1497,13 +1568,13 @@ impl PatchbayState {
             theme::section_label(
                 ui,
                 if self.selected_link_id.is_some() {
-                    "Detail propojení"
+                    "Link Details"
                 } else {
-                    "Detail audio uzlu"
+                    "Audio Node Details"
                 },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Zavřít").clicked() {
+                if ui.small_button("Close").clicked() {
                     self.selected_link_id = None;
                     self.selected_node_id = None;
                 }
@@ -1527,10 +1598,10 @@ impl PatchbayState {
                 );
                 if let Some(rule) = &link.enforced_by_rule {
                     ui.add_space(4.0);
-                    ui.colored_label(theme::ACCENT_BLUE, format!("Vynuceno: {rule}"));
+                    ui.colored_label(theme::ACCENT_BLUE, format!("Enforced by: {rule}"));
                 }
                 ui.add_space(10.0);
-                if ui.button("Rozpojit tento link").clicked() {
+                if ui.button("Disconnect link").clicked() {
                     self.record_and_destroy_link(link.id, graph, config, client);
                     self.selected_link_id = None;
                 }
@@ -1539,7 +1610,7 @@ impl PatchbayState {
                     let dst_node = graph.nodes.iter().find(|n| n.id == link.input_node_id);
                     if let (Some(src), Some(dst)) = (src_node, dst_node) {
                         ui.add_space(6.0);
-                        if ui.button("+ Zakázat pravidlem ([[deny]])").clicked() {
+                        if ui.button("+ Block with [[deny]]").clicked() {
                             let mut next = cfg.clone();
                             next.deny.push(DenyRule {
                                 name: format!("Block {} -> {}", src.label, dst.label),
@@ -1551,7 +1622,7 @@ impl PatchbayState {
                             });
                             client.send_command(IpcRequest::SaveConfig { config: next });
                         }
-                        if ui.button("+ Vynutit routu ([[route]])").clicked() {
+                        if ui.button("+ Enforce [[route]]").clicked() {
                             let mut next = cfg.clone();
                             next.route.push(RouteRule {
                                 name: format!("Route {} -> {}", src.label, dst.label),
@@ -1614,7 +1685,7 @@ impl PatchbayState {
                         ui.label(node.media_class.as_deref().unwrap_or("-"));
                         ui.end_row();
                         if let Some(m) = health.per_node.get(&node.id) {
-                            ui.label(egui::RichText::new("Signál").color(theme::TEXT_MUTED));
+                            ui.label(egui::RichText::new("Signal").color(theme::TEXT_MUTED));
                             ui.label(
                                 egui::RichText::new(m.state.label_cs()).color(
                                     if m.state == NodeActivityState::Running {
@@ -1651,19 +1722,19 @@ impl PatchbayState {
                     let cur_vol = volumes.get(&node.id).copied().unwrap_or_default();
                     ui.add_space(10.0);
                     ui.label(
-                        egui::RichText::new("Hlasitost & Ztlumení")
+                        egui::RichText::new("Volume & Mute")
                             .size(12.0)
                             .color(theme::TEXT_MUTED),
                     );
                     ui.horizontal(|ui| {
                         let mute_btn = if cur_vol.muted {
                             egui::Button::new(
-                                egui::RichText::new("Ztlumeno").color(Color32::WHITE),
+                                egui::RichText::new("Muted").color(Color32::WHITE),
                             )
                             .fill(theme::DANGER_RED)
                             .corner_radius(CornerRadius::same(6))
                         } else {
-                            egui::Button::new("Ztlumit").corner_radius(CornerRadius::same(6))
+                            egui::Button::new("Mute").corner_radius(CornerRadius::same(6))
                         };
                         if ui.add(mute_btn).clicked() {
                             client.set_node_mute(node.id, !cur_vol.muted);
@@ -1687,19 +1758,19 @@ impl PatchbayState {
                         graph.nodes.iter().map(NodeSnapshot::identity),
                     );
                     ui.label(
-                        egui::RichText::new("Vlastní pojmenování (Alias)")
+                        egui::RichText::new("Custom Alias")
                             .size(12.0)
                             .color(theme::TEXT_MUTED),
                     )
                     .on_hover_text(
-                        "Přejmenuje pouze tento konkrétní uzel/výstup pro přehlednost v Crimpu (přežije i restart OBS/PC). Interně se stále použije pravý PipeWire název.",
+                        "Renames this node/stream only inside Crimp. Internal PipeWire matching stays unchanged.",
                     );
                     if let Some((idx, count)) = inst_info
                         && (count > 1 || node.identity().is_stream())
                     {
                         ui.label(
                             egui::RichText::new(format!(
-                                "Platí jen pro tuto instanci (#{} z {count}) · uloží se trvale.",
+                                "Applies to this instance (#{} of {count}) · saved permanently.",
                                 idx + 1
                             ))
                             .size(10.5)
@@ -1709,12 +1780,12 @@ impl PatchbayState {
                     let alias_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.alias_input)
                             .desired_width(240.0)
-                            .hint_text("Např. OBS Hra nebo Sluchátka"),
+                            .hint_text("e.g. OBS Game or Headphones"),
                     );
                     let enter_save = alias_resp.lost_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
-                        if (ui.button("Uložit název").clicked() || enter_save)
+                        if (ui.button("Save alias").clicked() || enter_save)
                             && !self.alias_input.trim().is_empty()
                             && let Some(matcher) = node_to_exact_alias_matcher(graph, node)
                         {
@@ -1727,7 +1798,7 @@ impl PatchbayState {
                             });
                             client.send_command(IpcRequest::SaveConfig { config: next });
                         }
-                        if node.has_custom_alias && ui.button("Původní název").clicked() {
+                        if node.has_custom_alias && ui.button("Reset name").clicked() {
                             let mut next = cfg.clone();
                             if let Some(matcher) = node_to_exact_alias_matcher(graph, node) {
                                 let before = next.alias.len();
@@ -1759,12 +1830,12 @@ impl PatchbayState {
                     if !targets.is_empty() {
                         ui.add_space(10.0);
                         ui.label(
-                            egui::RichText::new("Rychlé stereo připojení (L->L, R->R):")
+                            egui::RichText::new("Quick stereo connect (L->L, R->R):")
                                 .size(12.0)
                                 .color(theme::TEXT_MUTED),
                         );
                         egui::ComboBox::from_id_salt(("quick_connect", node.id))
-                            .selected_text("Vyber cílový uzel...")
+                            .selected_text("Select target node...")
                             .width(240.0)
                             .show_ui(ui, |ui| {
                                 for target in targets {
@@ -1786,7 +1857,7 @@ impl PatchbayState {
                     let class = node.media_class.as_deref().unwrap_or("");
                     if class.contains("Sink") {
                         ui.add_space(10.0);
-                        if ui.button("Nastavit jako Default Sink").clicked() {
+                        if ui.button("Set as Default Sink").clicked() {
                             client.send_command(IpcRequest::SetDefaultDevice {
                                 kind: DefaultDeviceKind::Sink,
                                 node_name: Some(name.clone()),
@@ -1794,7 +1865,7 @@ impl PatchbayState {
                         }
                     } else if class.contains("Source") {
                         ui.add_space(10.0);
-                        if ui.button("Nastavit jako Default Source").clicked() {
+                        if ui.button("Set as Default Source").clicked() {
                             client.send_command(IpcRequest::SetDefaultDevice {
                                 kind: DefaultDeviceKind::Source,
                                 node_name: Some(name.clone()),
@@ -1813,13 +1884,13 @@ impl PatchbayState {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(format!("Aktivní spojení ({})", node_links.len()))
+                            egui::RichText::new(format!("Active Links ({})", node_links.len()))
                                 .size(12.0)
                                 .color(theme::TEXT_MUTED),
                         );
                         if node_links.len() > 1 {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Odpojit vše").clicked() {
+                                if ui.small_button("Disconnect all").clicked() {
                                     let undo_links: Vec<UndoLinkOp> = node_links
                                         .iter()
                                         .map(|l| UndoLinkOp::Create {
@@ -1837,7 +1908,7 @@ impl PatchbayState {
                                         })
                                         .collect();
                                     self.push_undo(UndoEntry {
-                                        label: format!("Odpojení všech linek ({})", node.label),
+                                        label: format!("Disconnect all links ({})", node.label),
                                         prev_config: self
                                             .persist_topology
                                             .then(|| config.cloned())
@@ -1875,7 +1946,7 @@ impl PatchbayState {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui.small_button("Odpojit").clicked() {
+                                            if ui.small_button("Disconnect").clicked() {
                                                 self.record_and_destroy_link(
                                                     l.id, graph, config, client,
                                                 );
@@ -1891,7 +1962,7 @@ impl PatchbayState {
             ui.add_space(10.0);
             ui.label(
                 egui::RichText::new(
-                    "Ovládání: Přetažením nebo kliknutím z libovolného konce (zelený <-> modrý) propojíš porty. Podržením Shift nebo tlačítkem Stereo L+R spojíš oba kanály najednou. Pravý klik na drát nebo Delete odpojí, Ctrl+Z / Ctrl+Y vrací změny zpět. Klik na % / MUTE na kartě rychle ztlumí uzel.",
+                    "Controls: Drag or click from either end (green <-> blue) to connect ports. Hold Shift or toggle Stereo L+R to link both channels. Right-click a wire or press Delete to disconnect, Ctrl+Z / Ctrl+Y undo/redo.",
                 )
                 .color(theme::TEXT_SUBTLE)
                 .size(11.5),
@@ -2119,6 +2190,235 @@ fn node_to_matcher(node: &NodeSnapshot) -> NodeMatcher {
     }
 }
 
+fn resolve_overlaps(
+    positions: &mut HashMap<u32, Pos2>,
+    nodes: &[&NodeSnapshot],
+    pinned_node_id: Option<u32>,
+) -> bool {
+    const MAX_PASSES: usize = 32;
+    let items: Vec<(u32, f32, f32)> = nodes
+        .iter()
+        .filter(|n| positions.contains_key(&n.id))
+        .map(|n| (n.id, node_width(n), node_height(n)))
+        .collect();
+
+    if items.len() < 2 {
+        return false;
+    }
+
+    let mut any_moved = false;
+    for _ in 0..MAX_PASSES {
+        let mut moved_this_pass = false;
+        for i in 0..items.len() {
+            let (id_i, wi, hi) = items[i];
+            for &(id_j, wj, hj) in &items[(i + 1)..] {
+                let (Some(&pi), Some(&pj)) = (positions.get(&id_i), positions.get(&id_j)) else {
+                    continue;
+                };
+                let ox = (pi.x + wi + TILE_GAP_X - pj.x).min(pj.x + wj + TILE_GAP_X - pi.x);
+                let oy = (pi.y + hi + TILE_GAP_Y - pj.y).min(pj.y + hj + TILE_GAP_Y - pi.y);
+                if ox <= 0.0 || oy <= 0.0 {
+                    continue;
+                }
+
+                let ci = Pos2::new(pi.x + wi * 0.5, pi.y + hi * 0.5);
+                let cj = Pos2::new(pj.x + wj * 0.5, pj.y + hj * 0.5);
+                let push_x = ox < oy * 0.85;
+
+                let (move_id, delta) = if pinned_node_id == Some(id_i) {
+                    if push_x {
+                        let sign = if cj.x < ci.x { -1.0 } else { 1.0 };
+                        (id_j, Vec2::new(sign * ox, 0.0))
+                    } else {
+                        let sign = if cj.y < ci.y { -1.0 } else { 1.0 };
+                        (id_j, Vec2::new(0.0, sign * oy))
+                    }
+                } else if pinned_node_id == Some(id_j) {
+                    if push_x {
+                        let sign = if ci.x < cj.x { -1.0 } else { 1.0 };
+                        (id_i, Vec2::new(sign * ox, 0.0))
+                    } else {
+                        let sign = if ci.y < cj.y { -1.0 } else { 1.0 };
+                        (id_i, Vec2::new(0.0, sign * oy))
+                    }
+                } else if push_x {
+                    if ci.x < cj.x || (ci.x == cj.x && id_i < id_j) {
+                        (id_j, Vec2::new(ox, 0.0))
+                    } else {
+                        (id_i, Vec2::new(ox, 0.0))
+                    }
+                } else if ci.y < cj.y || (ci.y == cj.y && id_i < id_j) {
+                    (id_j, Vec2::new(0.0, oy))
+                } else {
+                    (id_i, Vec2::new(0.0, oy))
+                };
+
+                if let Some(pos) = positions.get_mut(&move_id) {
+                    *pos += delta;
+                    moved_this_pass = true;
+                    any_moved = true;
+                }
+            }
+        }
+        if !moved_this_pass {
+            break;
+        }
+    }
+
+    any_moved
+}
+
+fn node_column_sort_key(col: usize, node: &NodeSnapshot) -> (u8, String, u32) {
+    let class = node.media_class.as_deref().unwrap_or("");
+    let priority = match col {
+        0 => u8::from(class != "Audio/Source"),
+        1 => u8::from(!node.is_virtual_crimp),
+        _ => u8::from(class != "Audio/Sink"),
+    };
+    (priority, node.label.to_ascii_lowercase(), node.id)
+}
+
+fn avg_neighbor_row(
+    node_id: u32,
+    adj: &HashMap<u32, Vec<u32>>,
+    primary_rows: &HashMap<u32, usize>,
+    fallback_rows: Option<&HashMap<u32, usize>>,
+) -> f32 {
+    let Some(neighbors) = adj.get(&node_id) else {
+        return f32::INFINITY;
+    };
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    for nid in neighbors {
+        if let Some(&r) = primary_rows.get(nid) {
+            sum += r as f32;
+            count += 1;
+        }
+    }
+    if count > 0 {
+        return sum / count as f32;
+    }
+    if let Some(fb) = fallback_rows {
+        for nid in neighbors {
+            if let Some(&r) = fb.get(nid) {
+                sum += r as f32;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            return sum / count as f32;
+        }
+    }
+    f32::INFINITY
+}
+
+fn compute_auto_layout(
+    graph: &GraphSnapshot,
+    visible_nodes: &[&NodeSnapshot],
+) -> HashMap<u32, Pos2> {
+    let mut positions = HashMap::new();
+    if visible_nodes.is_empty() {
+        return positions;
+    }
+
+    let visible_ids: HashSet<u32> = visible_nodes.iter().map(|n| n.id).collect();
+    let mut cols: [Vec<&NodeSnapshot>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for &node in visible_nodes {
+        cols[classify_column(node)].push(node);
+    }
+
+    for (col_idx, col_nodes) in cols.iter_mut().enumerate() {
+        col_nodes.sort_by_cached_key(|n| node_column_sort_key(col_idx, n));
+    }
+
+    let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
+    for link in &graph.links {
+        if visible_ids.contains(&link.output_node_id) && visible_ids.contains(&link.input_node_id) {
+            adj.entry(link.output_node_id)
+                .or_default()
+                .push(link.input_node_id);
+            adj.entry(link.input_node_id)
+                .or_default()
+                .push(link.output_node_id);
+        }
+    }
+
+    // Pass 1 (left-to-right): order col 1 by col 0 neighbors, then col 2 by col 1 (or col 0).
+    let col0_rows: HashMap<u32, usize> = cols[0]
+        .iter()
+        .enumerate()
+        .map(|(idx, n)| (n.id, idx))
+        .collect();
+    cols[1].sort_by(|a, b| {
+        let ba = avg_neighbor_row(a.id, &adj, &col0_rows, None);
+        let bb = avg_neighbor_row(b.id, &adj, &col0_rows, None);
+        ba.total_cmp(&bb)
+            .then_with(|| node_column_sort_key(1, a).cmp(&node_column_sort_key(1, b)))
+    });
+
+    let col1_rows: HashMap<u32, usize> = cols[1]
+        .iter()
+        .enumerate()
+        .map(|(idx, n)| (n.id, idx))
+        .collect();
+    cols[2].sort_by(|a, b| {
+        let ba = avg_neighbor_row(a.id, &adj, &col1_rows, Some(&col0_rows));
+        let bb = avg_neighbor_row(b.id, &adj, &col1_rows, Some(&col0_rows));
+        ba.total_cmp(&bb)
+            .then_with(|| node_column_sort_key(2, a).cmp(&node_column_sort_key(2, b)))
+    });
+
+    // Pass 2 (right-to-left refinement): align col 0 sources near their col 1 / col 2 targets.
+    let col2_rows: HashMap<u32, usize> = cols[2]
+        .iter()
+        .enumerate()
+        .map(|(idx, n)| (n.id, idx))
+        .collect();
+    cols[0].sort_by(|a, b| {
+        let ba = avg_neighbor_row(a.id, &adj, &col1_rows, Some(&col2_rows));
+        let bb = avg_neighbor_row(b.id, &adj, &col1_rows, Some(&col2_rows));
+        ba.total_cmp(&bb)
+            .then_with(|| node_column_sort_key(0, a).cmp(&node_column_sort_key(0, b)))
+    });
+
+    // Compute dynamic X positions collapsing empty columns cleanly.
+    let mut col_x = [0.0f32; 3];
+    let mut cursor_x = 0.0f32;
+    for (col_idx, col_nodes) in cols.iter().enumerate() {
+        if col_nodes.is_empty() {
+            continue;
+        }
+        col_x[col_idx] = cursor_x;
+        let max_w = col_nodes
+            .iter()
+            .map(|n| node_width(n))
+            .fold(0.0f32, f32::max);
+        cursor_x += max_w + AUTO_COL_GAP_X;
+    }
+
+    let col_heights: [f32; 3] = std::array::from_fn(|col_idx| {
+        let col_nodes = &cols[col_idx];
+        if col_nodes.is_empty() {
+            0.0
+        } else {
+            let sum_h: f32 = col_nodes.iter().map(|n| node_height(n)).sum();
+            sum_h + (col_nodes.len() - 1) as f32 * AUTO_ROW_GAP_Y
+        }
+    });
+    let tallest_h = col_heights.iter().copied().fold(0.0f32, f32::max);
+
+    for (col_idx, col_nodes) in cols.iter().enumerate() {
+        let mut y = ((tallest_h - col_heights[col_idx]) * 0.5).max(0.0);
+        for &node in col_nodes {
+            positions.insert(node.id, Pos2::new(col_x[col_idx], y));
+            y += node_height(node) + AUTO_ROW_GAP_Y;
+        }
+    }
+
+    resolve_overlaps(&mut positions, visible_nodes, None);
+    positions
+}
+
 fn classify_column(node: &NodeSnapshot) -> usize {
     if node.is_virtual_crimp {
         return 1;
@@ -2205,3 +2505,198 @@ fn truncate_label(text: &str, max_chars: usize) -> String {
 // Re-export pro potlačení nepoužitého importu BTreeMap v budoucnu (využívá SavedLayout).
 #[allow(dead_code)]
 fn _unused_check(_m: BTreeMap<String, String>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crimp_proto::graph::{LinkSnapshot, PortDirection};
+
+    fn make_port(id: u32, node_id: u32, dir: PortDirection, name: &str) -> PortInfo {
+        PortInfo {
+            id,
+            node_id,
+            port_name: Some(name.to_string()),
+            direction: dir,
+            channel: None,
+        }
+    }
+
+    fn make_node(
+        id: u32,
+        label: &str,
+        media_class: &str,
+        is_virtual: bool,
+        out_ports: usize,
+        in_ports: usize,
+    ) -> NodeSnapshot {
+        NodeSnapshot {
+            id,
+            label: label.to_string(),
+            node_name: Some(label.to_string()),
+            node_description: None,
+            node_nick: None,
+            application_name: None,
+            media_name: None,
+            process_binary: None,
+            target_object: None,
+            media_class: Some(media_class.to_string()),
+            node_latency: None,
+            node_rate: None,
+            is_virtual_crimp: is_virtual,
+            has_custom_alias: false,
+            output_ports: (0..out_ports)
+                .map(|i| make_port(id * 100 + i as u32, id, PortDirection::Output, "FL"))
+                .collect(),
+            input_ports: (0..in_ports)
+                .map(|i| make_port(id * 100 + 50 + i as u32, id, PortDirection::Input, "FL"))
+                .collect(),
+        }
+    }
+
+    fn assert_no_overlaps(positions: &HashMap<u32, Pos2>, nodes: &[&NodeSnapshot]) {
+        for i in 0..nodes.len() {
+            for j in (i + 1)..nodes.len() {
+                let a = nodes[i];
+                let b = nodes[j];
+                let pa = positions[&a.id];
+                let pb = positions[&b.id];
+                let wa = node_width(a);
+                let ha = node_height(a);
+                let wb = node_width(b);
+                let hb = node_height(b);
+                let ox = (pa.x + wa + TILE_GAP_X - pb.x).min(pb.x + wb + TILE_GAP_X - pa.x);
+                let oy = (pa.y + ha + TILE_GAP_Y - pb.y).min(pb.y + hb + TILE_GAP_Y - pa.y);
+                assert!(
+                    ox <= 0.01 || oy <= 0.01,
+                    "Tiles {} ({pa:?}, {wa}x{ha}) and {} ({pb:?}, {wb}x{hb}) overlap (ox={ox}, oy={oy})",
+                    a.label,
+                    b.label
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_overlaps_never_leaves_overlapping_tiles() {
+        let nodes = vec![
+            make_node(1, "A", "Stream/Output/Audio", false, 2, 0),
+            make_node(2, "B", "Stream/Output/Audio", false, 2, 0),
+            make_node(3, "C", "Audio/Sink", false, 0, 2),
+            make_node(4, "D", "Audio/Sink", false, 0, 2),
+            make_node(5, "E", "Audio/Sink", true, 2, 2),
+            make_node(6, "F", "Stream/Output/Audio", false, 4, 0),
+        ];
+        let refs: Vec<&NodeSnapshot> = nodes.iter().collect();
+
+        // All stacked at origin or partially overlapping.
+        let mut positions = HashMap::from([
+            (1, Pos2::new(0.0, 0.0)),
+            (2, Pos2::new(0.0, 0.0)),
+            (3, Pos2::new(10.0, 20.0)),
+            (4, Pos2::new(0.0, 0.0)),
+            (5, Pos2::new(30.0, 10.0)),
+            (6, Pos2::new(0.0, 5.0)),
+        ]);
+
+        assert!(resolve_overlaps(&mut positions, &refs, None));
+        assert_no_overlaps(&positions, &refs);
+
+        // Pin node 1 directly on top of node 2; node 1 must stay fixed while node 2 moves away.
+        let pinned_target = Pos2::new(100.0, 100.0);
+        positions.insert(1, pinned_target);
+        positions.insert(2, Pos2::new(110.0, 108.0));
+        let pair_refs = [&nodes[0], &nodes[1]];
+        assert!(resolve_overlaps(&mut positions, &pair_refs, Some(1)));
+        assert_eq!(positions[&1], pinned_target);
+        assert_no_overlaps(&positions, &pair_refs);
+    }
+
+    #[test]
+    fn auto_arrange_orders_by_signal_flow_and_collapses_empty_middle_column() {
+        let src_a = make_node(1, "Alpha", "Stream/Output/Audio", false, 2, 0);
+        let src_b = make_node(2, "Beta", "Stream/Output/Audio", false, 2, 0);
+        let sink_1 = make_node(3, "Headphones", "Audio/Sink", false, 0, 2);
+        let sink_2 = make_node(4, "Speakers", "Audio/Sink", false, 0, 2);
+
+        // Case 1: no middle column — col 0 and col 2 should sit directly adjacent.
+        let graph_no_mid = GraphSnapshot {
+            nodes: vec![src_a.clone(), src_b.clone(), sink_1.clone(), sink_2.clone()],
+            links: vec![
+                LinkSnapshot {
+                    id: 10,
+                    output_node_id: 2,
+                    output_port_id: 200,
+                    output_label: "Beta".into(),
+                    input_node_id: 3,
+                    input_port_id: 350,
+                    input_label: "Headphones".into(),
+                    enforced_by_rule: None,
+                },
+                LinkSnapshot {
+                    id: 11,
+                    output_node_id: 1,
+                    output_port_id: 100,
+                    output_label: "Alpha".into(),
+                    input_node_id: 4,
+                    input_port_id: 450,
+                    input_label: "Speakers".into(),
+                    enforced_by_rule: None,
+                },
+            ],
+        };
+        let refs_no_mid: Vec<&NodeSnapshot> = graph_no_mid.nodes.iter().collect();
+        let pos_no_mid = compute_auto_layout(&graph_no_mid, &refs_no_mid);
+        assert_no_overlaps(&pos_no_mid, &refs_no_mid);
+        let expected_sink_x = node_width(&src_a) + AUTO_COL_GAP_X;
+        assert!((pos_no_mid[&3].x - expected_sink_x).abs() < 0.01);
+        // Connected pairs must align vertically with zero cable crossings
+        // (Alpha <-> Speakers, Beta <-> Headphones).
+        assert!(
+            (pos_no_mid[&1].y - pos_no_mid[&4].y).abs() < 0.01,
+            "Expected Alpha to align vertically with Speakers"
+        );
+        assert!(
+            (pos_no_mid[&2].y - pos_no_mid[&3].y).abs() < 0.01,
+            "Expected Beta to align vertically with Headphones"
+        );
+        assert_eq!(
+            pos_no_mid[&1].y < pos_no_mid[&2].y,
+            pos_no_mid[&4].y < pos_no_mid[&3].y,
+            "Connected cables should not cross"
+        );
+
+        // Case 2: with virtual sink in middle column — 3 cleanly spaced columns.
+        let bus = make_node(5, "Stream-Game", "Audio/Sink", true, 2, 2);
+        let graph_with_mid = GraphSnapshot {
+            nodes: vec![src_a, src_b, bus.clone(), sink_1, sink_2],
+            links: vec![
+                LinkSnapshot {
+                    id: 20,
+                    output_node_id: 1,
+                    output_port_id: 100,
+                    output_label: "Alpha".into(),
+                    input_node_id: 5,
+                    input_port_id: 550,
+                    input_label: "Stream-Game".into(),
+                    enforced_by_rule: None,
+                },
+                LinkSnapshot {
+                    id: 21,
+                    output_node_id: 5,
+                    output_port_id: 500,
+                    output_label: "Stream-Game".into(),
+                    input_node_id: 3,
+                    input_port_id: 350,
+                    input_label: "Headphones".into(),
+                    enforced_by_rule: None,
+                },
+            ],
+        };
+        let refs_mid: Vec<&NodeSnapshot> = graph_with_mid.nodes.iter().collect();
+        let pos_mid = compute_auto_layout(&graph_with_mid, &refs_mid);
+        assert_no_overlaps(&pos_mid, &refs_mid);
+        assert!(pos_mid[&1].x < pos_mid[&5].x && pos_mid[&5].x < pos_mid[&3].x);
+        assert!((pos_mid[&5].x - expected_sink_x).abs() < 0.01);
+        assert!((pos_mid[&3].x - (expected_sink_x + node_width(&bus) + AUTO_COL_GAP_X)).abs() < 0.01);
+    }
+}

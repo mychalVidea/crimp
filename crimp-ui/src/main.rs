@@ -141,7 +141,7 @@ impl eframe::App for CrimpGuiApp {
                         ui.painter()
                             .circle_filled(dot_rect.center(), 3.8, theme::ECONOMY_GREEN);
                         ui.label(
-                            egui::RichText::new("Aktivní")
+                            egui::RichText::new("Active")
                                 .color(theme::ECONOMY_GREEN)
                                 .size(12.5),
                         );
@@ -151,7 +151,7 @@ impl eframe::App for CrimpGuiApp {
                         ui.painter()
                             .circle_filled(dot_rect.center(), 3.8, theme::DANGER_RED);
                         ui.label(
-                            egui::RichText::new("Odpojeno")
+                            egui::RichText::new("Disconnected")
                                 .color(theme::DANGER_RED)
                                 .size(12.5),
                         );
@@ -160,12 +160,12 @@ impl eframe::App for CrimpGuiApp {
                                 .size(11.0)
                                 .color(theme::TEXT_SUBTLE),
                         );
-                        if ui.button("Spustit daemon").clicked() {
+                        if ui.button("Start daemon").clicked() {
                             match self.client.spawn_background_daemon() {
                                 Ok(()) => {
                                     self.set_feedback(ActionFeedback {
                                         is_error: false,
-                                        message: "Spouštím Crimp daemon...".into(),
+                                        message: "Starting Crimp daemon...".into(),
                                     });
                                     self.client.refresh_now();
                                 }
@@ -195,7 +195,7 @@ impl eframe::App for CrimpGuiApp {
                                     .color(theme::TEXT_PRIMARY)
                                     .size(12.5),
                             )
-                            .on_hover_text("Aktuální PipeWire buffer (vzorky), sample rate a výsledná latence");
+                            .on_hover_text("Current PipeWire buffer (samples), sample rate, and latency");
                         }
                     }
 
@@ -250,19 +250,19 @@ impl eframe::App for CrimpGuiApp {
                         };
                         let video_note = if video_xruns > 0 {
                             format!(
-                                "\n(Mimo to {video_xruns}× u Video/Screencast streamů OBS/KWin – nemá vliv na zvuk)"
+                                "\n(Plus {video_xruns} on video/screencast streams — does not affect audio)"
                             )
                         } else {
                             String::new()
                         };
                         let mut tip = if new_audio_xruns == 0 && total_audio_xruns == 0 {
                             format!(
-                                "Zvuk běží čistě bez výpadků (aktivních uzlů: {}).{video_note}",
+                                "Audio is running clean (active nodes: {}).{video_note}",
                                 snap.audio_health.active_nodes
                             )
                         } else if new_audio_xruns == 0 {
                             format!(
-                                "Od vynulování: 0 nových audio výpadků (celkem od startu PipeWire: {total_audio_xruns}).{video_note}"
+                                "Since reset: 0 new audio dropouts (PipeWire lifetime total: {total_audio_xruns}).{video_note}"
                             )
                         } else {
                             let lines: Vec<String> = offenders
@@ -275,11 +275,11 @@ impl eframe::App for CrimpGuiApp {
                                         .as_ref()
                                         .and_then(|g| g.nodes.iter().find(|n| n.id == m.id))
                                         .map_or(m.name.as_str(), |n| n.label.as_str());
-                                    format!("• {label} (#{}): {d}×", m.id)
+                                    format!("• {label} (#{}): {d}x", m.id)
                                 })
                                 .collect();
                             format!(
-                                "Detekovány výpadky zvuku (xruns)!\n{}{video_note}\nTip: zvedni Quantum (např. 256 -> 512) v PipeWire Settings.\nKliknutím na číslo vynuluješ počítadlo a můžeš sledovat jen nové výpadky.",
+                                "Audio dropouts (xruns) detected!\n{}{video_note}\nTip: raise Quantum (e.g. 256 -> 512) in Settings.\nClick to reset the counter.",
                                 lines.join("\n")
                             )
                         };
@@ -288,7 +288,7 @@ impl eframe::App for CrimpGuiApp {
                             && total_audio_xruns == 0
                             && video_xruns == 0
                         {
-                            tip = "PipeWire profiler aktivní · žádné výpadky (xruns).".into();
+                            tip = "PipeWire profiler active · 0 xruns.".into();
                         }
                         if ui
                             .add(
@@ -315,7 +315,7 @@ impl eframe::App for CrimpGuiApp {
                             .active_scene_id
                             .as_deref()
                             .and_then(|id| snap.scenes.iter().find(|s| s.id == id))
-                            .map_or("Scéna...", |s| s.name.as_str());
+                            .map_or("Scene...", |s| s.name.as_str());
                         egui::ComboBox::from_id_salt("top_bar_scene_picker")
                             .selected_text(active_label)
                             .width(125.0)
@@ -332,9 +332,9 @@ impl eframe::App for CrimpGuiApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .button("Do lišty")
+                            .button("To Tray")
                             .on_hover_text(
-                                "Zavře toto okno do oznamovací oblasti (system tray), daemon i pravidla běží dál",
+                                "Close window to system tray while daemon and rules keep running",
                             )
                             .clicked()
                         {
@@ -344,7 +344,7 @@ impl eframe::App for CrimpGuiApp {
                         if snap.restart_ready {
                             if ui
                                 .add(
-                                    egui::Button::new("Restartovat UI")
+                                    egui::Button::new("Restart UI")
                                         .fill(theme::ACCENT_BLUE)
                                         .corner_radius(CornerRadius::same(7)),
                                 )
@@ -368,7 +368,7 @@ impl eframe::App for CrimpGuiApp {
                             }
                         } else if snap.update_in_progress {
                             ui.label(
-                                egui::RichText::new("Aktualizuji...")
+                                egui::RichText::new("Updating...")
                                     .color(theme::ACCENT_BLUE)
                                     .size(12.0),
                             );
@@ -378,14 +378,14 @@ impl eframe::App for CrimpGuiApp {
                             if ui
                                 .add(
                                     egui::Button::new(format!(
-                                        "Aktualizovat na v{}",
+                                        "Update to v{}",
                                         upd.latest_version
                                     ))
                                     .fill(theme::ACCENT_BLUE)
                                     .corner_radius(CornerRadius::same(7)),
                                 )
                                 .on_hover_text(
-                                    "Stáhne předkompilovaný balíček z GitHub Actions bez kompilace a bez zamrznutí okna.",
+                                    "Downloads prebuilt package from GitHub Actions without local compilation.",
                                 )
                                 .clicked()
                             {
@@ -395,7 +395,7 @@ impl eframe::App for CrimpGuiApp {
                             let update_resp = ui
                                 .button("Update")
                                 .on_hover_text(
-                                    "Levý klik: zkontroluje verzi na GitHubu; jen pokud vyšel novější build, stáhne prepackage.\nPravý klik: jen ověří dostupnost nové verze.",
+                                    "Left click: check GitHub and install if newer.\nRight click: check only.",
                                 );
                             if update_resp.clicked() {
                                 self.client.check_and_update();
@@ -406,9 +406,9 @@ impl eframe::App for CrimpGuiApp {
                         }
 
                         if ui
-                            .button("Načíst pravidla")
+                            .button("Reload")
                             .on_hover_text(
-                                "Okamžitě znovu načte rules.toml v daemonu i uložené rozložení karet",
+                                "Reload rules.toml in daemon and saved node layout",
                             )
                             .clicked()
                         {
@@ -417,8 +417,8 @@ impl eframe::App for CrimpGuiApp {
                         theme::spec_divider(ui);
 
                         for (tab, label) in [
-                            (ActiveTab::Rules, "Pravidla & Blocklist"),
-                            (ActiveTab::Settings, "PipeWire Settings"),
+                            (ActiveTab::Rules, "Rules"),
+                            (ActiveTab::Settings, "Settings"),
                             (ActiveTab::Patchbay, "Patchbay"),
                         ] {
                             let active = self.tab == tab;
@@ -465,7 +465,7 @@ impl eframe::App for CrimpGuiApp {
                         };
                         ui.colored_label(color, &fb.message);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("×").on_hover_text("Skrýt zprávu").clicked() {
+                            if ui.small_button("×").on_hover_text("Dismiss").clicked() {
                                 dismiss_feedback = true;
                             }
                         });
@@ -538,7 +538,7 @@ fn main() -> eframe::Result<()> {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "Použití: crimp-ui [--window | --new-window | --tray | --no-tray | --version | --help]"
+                    "Usage: crimp-ui [--window | --new-window | --tray | --no-tray | --version | --help]"
                 );
                 return Ok(());
             }
@@ -572,7 +572,7 @@ fn main() -> eframe::Result<()> {
             .with_app_id("crimp")
             .with_inner_size([1240.0, 760.0])
             .with_min_inner_size([860.0, 520.0])
-            .with_title("Crimp – PipeWire Patchbay & Settings"),
+            .with_title("Crimp — PipeWire Patchbay & Settings"),
         ..Default::default()
     };
 

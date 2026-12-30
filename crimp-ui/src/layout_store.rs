@@ -31,7 +31,7 @@ impl ScrollMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Scroll: Auto",
-            Self::Pan => "Scroll: Posun",
+            Self::Pan => "Scroll: Pan",
             Self::Zoom => "Scroll: Zoom",
         }
     }

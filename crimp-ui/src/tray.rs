@@ -210,7 +210,7 @@ impl ksni::Tray for CrimpTray {
     }
 
     fn title(&self) -> String {
-        "Crimp – PipeWire Patchbay".to_string()
+        "Crimp — PipeWire Patchbay".to_string()
     }
 
     fn icon_name(&self) -> String {
@@ -224,7 +224,7 @@ impl ksni::Tray for CrimpTray {
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
             title: "Crimp Audio Patchbay".into(),
-            description: "Kliknutím otevřeš Patchbay & PipeWire nastavení".into(),
+            description: "Click to open Patchbay & PipeWire settings".into(),
             ..Default::default()
         }
     }
@@ -237,13 +237,13 @@ impl ksni::Tray for CrimpTray {
         use ksni::menu::{StandardItem, SubMenu};
         let mut items: Vec<MenuItem<Self>> = vec![
             StandardItem {
-                label: "Otevřít Crimp".into(),
+                label: "Open Crimp".into(),
                 activate: Box::new(|_this: &mut Self| open_or_focus_window()),
                 ..Default::default()
             }
             .into(),
             StandardItem {
-                label: "Skrýt okno do lišty".into(),
+                label: "Hide window to tray".into(),
                 activate: Box::new(|_this: &mut Self| {
                     let _ = send_line(&ui_window_socket_path(), "quit");
                 }),
@@ -275,7 +275,7 @@ impl ksni::Tray for CrimpTray {
                 .collect();
             items.push(
                 SubMenu {
-                    label: "Scény / Profily".into(),
+                    label: "Scenes / Presets".into(),
                     submenu: scene_items,
                     ..Default::default()
                 }
@@ -286,7 +286,7 @@ impl ksni::Tray for CrimpTray {
 
         items.push(
             StandardItem {
-                label: "Načíst pravidla (rules.toml)".into(),
+                label: "Reload rules (rules.toml)".into(),
                 activate: Box::new(|_this: &mut Self| {
                     let sock = resolve_socket_path(None);
                     let _ = send_request(&sock, &IpcRequest::Reload);
@@ -298,7 +298,7 @@ impl ksni::Tray for CrimpTray {
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {
-                label: "Ukončit Crimp UI".into(),
+                label: "Quit Crimp UI".into(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = send_line(&ui_window_socket_path(), "quit");
                     this.running.store(false, Ordering::SeqCst);

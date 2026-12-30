@@ -196,7 +196,7 @@ impl CrimpClient {
                                 let _ = fb_ipc.send(ActionFeedback {
                                     is_error: true,
                                     message: format!(
-                                        "Nelze přepnout ztlumení uzlu #{node_id} (vyžaduje wpctl / WirePlumber)"
+                                        "Cannot toggle mute for node #{node_id} (requires wpctl / WirePlumber)"
                                     ),
                                 });
                             }
@@ -217,7 +217,7 @@ impl CrimpClient {
                                 let _ = fb_ipc.send(ActionFeedback {
                                     is_error: true,
                                     message: format!(
-                                        "Nelze nastavit hlasitost uzlu #{node_id} (vyžaduje wpctl / WirePlumber)"
+                                        "Cannot set volume for node #{node_id} (requires wpctl / WirePlumber)"
                                     ),
                                 });
                             }
@@ -233,7 +233,7 @@ impl CrimpClient {
                                     tray::refresh_tray_menu();
                                     ActionFeedback {
                                         is_error: false,
-                                        message: format!("Scéna '{}' uložena", info.name),
+                                        message: format!("Scene '{}' saved", info.name),
                                     }
                                 }
                                 Err(err) => ActionFeedback {
@@ -259,7 +259,7 @@ impl CrimpClient {
                                             ActionFeedback {
                                                 is_error: false,
                                                 message: format!(
-                                                    "Scéna '{scene_name}' aktivována"
+                                                    "Scene '{scene_name}' activated"
                                                 ),
                                             }
                                         }
@@ -269,7 +269,7 @@ impl CrimpClient {
                                         },
                                         Ok(other) => ActionFeedback {
                                             is_error: false,
-                                            message: format!("Provedeno: {other:?}"),
+                                            message: format!("Done: {other:?}"),
                                         },
                                         Err(err) => ActionFeedback {
                                             is_error: true,
@@ -279,7 +279,7 @@ impl CrimpClient {
                                 }
                                 Err(err) => ActionFeedback {
                                     is_error: true,
-                                    message: format!("Nelze načíst scénu: {err}"),
+                                    message: format!("Failed to load scene: {err}"),
                                 },
                             };
                             let _ = fb_ipc.send(fb);
@@ -299,7 +299,7 @@ impl CrimpClient {
                                     tray::refresh_tray_menu();
                                     ActionFeedback {
                                         is_error: false,
-                                        message: "Scéna byla smazána".into(),
+                                        message: "Scene deleted".into(),
                                     }
                                 }
                                 Err(err) => ActionFeedback {
@@ -334,7 +334,7 @@ impl CrimpClient {
                                 },
                                 Ok(other) => ActionFeedback {
                                     is_error: false,
-                                    message: format!("Provedeno: {other:?}"),
+                                    message: format!("Done: {other:?}"),
                                 },
                                 Err(err) => ActionFeedback {
                                     is_error: true,
@@ -445,7 +445,7 @@ impl CrimpClient {
                     Ok(info) => {
                         let msg = if info.update_available {
                             format!(
-                                "Nová verze k dispozici: v{} ({}) — klikni na Aktualizovat.",
+                                "New version available: v{} ({}) — click Update.",
                                 info.latest_version, info.source_label
                             )
                         } else {
@@ -454,7 +454,7 @@ impl CrimpClient {
                                 .as_deref()
                                 .map(|s| format!(" · {s}"))
                                 .unwrap_or_default();
-                            format!("Crimp je aktuální (v{}{c}).", info.current_version)
+                            format!("Crimp is up to date (v{}{c}).", info.current_version)
                         };
                         if let Ok(mut g) = snap.lock() {
                             g.update_info = Some(info);
@@ -491,7 +491,7 @@ impl CrimpClient {
 
         let _ = tx.send(ActionFeedback {
             is_error: false,
-            message: "Ověřuji dostupnost aktualizace na GitHubu...".into(),
+            message: "Checking GitHub for updates...".into(),
         });
         ctx.request_repaint();
 
@@ -513,7 +513,7 @@ impl CrimpClient {
                             ActionFeedback {
                                 is_error: false,
                                 message: format!(
-                                    "Crimp je aktuální (v{}{c}).",
+                                    "Crimp is up to date (v{}{c}).",
                                     info.current_version
                                 ),
                             }
@@ -521,7 +521,7 @@ impl CrimpClient {
                             let _ = tx.send(ActionFeedback {
                                 is_error: false,
                                 message: format!(
-                                    "Stahuji aktualizaci v{} ({})...",
+                                    "Downloading update v{} ({})...",
                                     info.latest_version, info.source_label
                                 ),
                             });
@@ -600,7 +600,7 @@ impl CrimpClient {
             .arg("--new-window")
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("Nelze znovu spustit UI ({}): {e}", exe.display()))
+            .map_err(|e| format!("Failed to restart UI ({}): {e}", exe.display()))
     }
 }
 
@@ -734,7 +734,7 @@ fn ensure_background_daemon_started() -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("Nelze spustit '{}': {e}", binary.display()))
+        .map_err(|e| format!("Failed to launch '{}': {e}", binary.display()))
 }
 
 fn poll_daemon(socket_path: &Path, out: &Arc<Mutex<UiSnapshot>>, poll_volumes: bool) {

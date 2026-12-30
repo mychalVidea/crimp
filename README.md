@@ -4,71 +4,103 @@
 ![Platform](https://img.shields.io/badge/Platform-Linux%20PipeWire-blue)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
-**Crimp** je ultralehký PipeWire **Patchbay GUI** (alternativa ke `qpwgraph`), **routing/blocklist daemon** a **live DSP/Settings inspektor** pro Linux v čistém Rustu.
+**Crimp** is a lightweight PipeWire **patchbay GUI** (an alternative to `qpwgraph`), **routing & blocklist daemon**, and **live DSP / settings inspector** for Linux written in pure Rust.
 
 ---
 
-## Rychlá instalace (jako aplikace z GitHubu)
+## Quick Install
 
-Jediný příkaz stáhne předkompilovaný balíček z GitHub Releases (případně sestaví ze zdrojů, pokud release ještě není vydán), nainstaluje **`crimp`** + **`crimp-ui`**, přidá ikonu aplikace **Crimp** do systémového menu (`.desktop`) a zapne uživatelskou službu `crimp.service`:
+Download the latest prebuilt Linux release from GitHub (falls back to building from source if needed), install **`crimp`** + **`crimp-ui`**, register the desktop entry (`.desktop`), and enable `crimp.service`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mychalVidea/crimp/main/install.sh | bash
 ```
 
-Jen kontrola kompatibility bez instalace (funguje na CachyOS, Archu, Fedoře, Ultramarine, Debianu i Ubuntu):
+Check system compatibility without installing (Arch/CachyOS, Fedora/Ultramarine, Debian/Ubuntu):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mychalVidea/crimp/main/install.sh | bash -s -- --check
 ```
 
-Odinstalování:
+Uninstall (keeps `~/.config/crimp/rules.toml`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mychalVidea/crimp/main/install.sh | bash -s -- --uninstall
 ```
 
-Pro **Arch / CachyOS** je připraven [`contrib/PKGBUILD`](contrib/PKGBUILD), pro **Fedoru / Ultramarine** RPM specifikace [`contrib/crimp.spec`](contrib/crimp.spec). Release binárky v GitHub Actions se staví na `ubuntu-24.04` (PipeWire `1.0+`, glibc `2.39+`; na starších systémech `install.sh` automaticky přepne na sestavení ze zdrojů).
+Packages are also available for **Arch / CachyOS** ([`contrib/PKGBUILD`](contrib/PKGBUILD)), **Fedora / Ultramarine** ([`contrib/crimp.spec`](contrib/crimp.spec)), and **Debian / Ubuntu** (`.deb` attached to GitHub Releases).
 
 ---
 
-## Proč Crimp vs samotný qpwgraph / WirePlumber
+## Key Features
 
-- **`crimp-ui` (nativní `egui` + `glow`, bez Electronu):** Lehké desktopové okno s interaktivním Patchbay grafem (přetahování uzlů, tahání Bézierových kabelů mezi piny, rozpojování pravým kliknutím) a přehledem živých **PipeWire nastavení**.
-- **Aktivní ochrana grafu (daemon `crimp`):** Na rozdíl od čistě pasivního patchbaye Crimp trvale hlídá `Registry` události a chrání tvou topologii před nechtěnými auto-linky WirePlumberu (`[[deny]]` + `[[route]]` s `exclusive = true`).
-- **Kompletní PipeWire Settings inspektor & ovládání:** Živě čte PipeWire `Core` i `Metadata` (`settings` a `default`) — vidíš přesnou latenci v ms, aktivní quantum, sample rate, `clock.min-quantum`, `clock.max-quantum`, `clock.allowed-rates`, `clock.quantum-limit`, `default.audio.sink`, `default.audio.source` a všechny surové metadata klíče v jedné tabulce.
-- **Virtuální audio sběrnice (`[[virtual_sink]]`):** Deklarativní Null Sinky spravované přímo daemonem.
-- **Dynamické DSP profily (`[[dsp_profile]]`):** Např. při startu DAW automaticky sníží `clock.force-quantum` na `128`, po ukončení jej vrátí na výchozí.
-- **Prekompilované balíčky na GitHub Actions:** Každý push do `main` automaticky sestaví přenosný `.tar.gz` balíček pod rolling tagem `latest` (i tagy `v*`), takže se při `crimp update` nebo tlačítku **Update** v UI nic nemusí kompilovat lokálně (jen pokud je vzdálený build novější než nainstalovaný).
-- **Start se systémem & tichá tray ikona (`crimp-ui --tray`):** V *PipeWire Settings* lze jedním klikem zapnout autostart daemona (`crimp.service`) i lehké tray ikony (`~/.config/autostart/crimp-tray.desktop`) — po přihlášení se rovnou načtou všechna pravidla na pozadí a hlavní okno se neotvírá, dokud jej nevyvoláš z lišty nebo menu.
-- **Hot-reload & Unix IPC:** Změny v `~/.config/crimp/rules.toml` se načtou automaticky do 2 s nebo okamžitě přes `crimp reload` / tlačítko v UI.
+- **Native `egui` + `glow` Patchbay (`crimp-ui`):** No Electron bloat. Drag nodes, wire Bézier cables between ports, stereo L+R linking, undo/redo, search, and clean saved layouts (ephemeral loopback/portal streams are ignored automatically).
+- **Active Topology Guard (`crimp` daemon):** Unlike passive patchbays, Crimp watches the PipeWire registry and enforces `[[deny]]` and `[[route]]` rules against WirePlumber auto-linking.
+- **Stable Metadata Matching:** Matches `node.name`, `node.description`, `node.nick`, `application.name`, `media.name`, `application.process.binary`, and `target.object` first — `instance = N` is only used when multiple live streams are completely identical, with a UI warning suggesting named virtual buses.
+- **Respectful Default Device Handling:** Switching default output/input in KDE Plasma or `wpctl` is respected by default (`enforce_default_sink = false`, `enforce_default_source = false`), with optional locking in Settings.
+- **Live PipeWire Clock & Settings Inspector:** View and adjust effective latency (ms), quantum, sample rate, min/max/limit quantum, allowed rates, power-of-two quantum, and raw `settings` / `default` / `core` properties.
+- **Virtual Audio Buses (`[[virtual_sink]]`):** Declarative null sinks managed directly by the daemon (one-click `Stream-Game` / `Stream-Voice` presets included).
+- **Scenes & System Tray (`crimp-ui --tray`):** Save and switch full audio presets from the top bar or tray icon, with optional autostart (`crimp.service` + tray).
+- **Versioned GitHub Releases & Hot-Reload:** Config changes in `~/.config/crimp/rules.toml` hot-reload automatically or via `crimp reload`.
 
 ---
 
-## Architektura Workspace
+## AI & Terminal Automation
+
+Every query and mutation command supports `--json` for scripts, shell pipelines, and AI agents:
+
+```bash
+# Inspect live audio graph, nodes, port IDs, and links
+crimp graph --json
+
+# Create a named virtual sink to isolate game / voice / OBS tracks
+crimp virtual-sink add crimp_stream_game --desc "Stream-Game" --json
+
+# Wire output node:port -> input node:port (persisted to rules.toml)
+crimp link 84:841 120:1201 --json
+
+# Remove a link (add --no-persist for temporary change)
+crimp unlink 155 --json
+
+# Preview or clean duplicate, disabled auto, and stale hardware rules
+crimp cleanup --dry-run --json
+crimp cleanup --json
+
+# Control live DSP clock and default-device locking
+crimp set-quantum 256 --json
+crimp set-rate 48000 --json
+crimp enforce-default sink off --json
+
+# Raw JSON IPC passthrough (reads argument or stdin with "-")
+crimp ipc '{"cmd":"status"}'
+```
+
+---
+
+## Workspace Layout
 
 ```text
 crimp/
 ├── Cargo.toml                 # Workspace + daemon & CLI (`crimp`)
-├── install.sh                 # Jednoduchý GitHub instalátor balíčku a .desktop appky
-├── crimp.svg                  # Vektorová ikona aplikace
+├── install.sh                 # One-line GitHub installer
+├── crimp.svg                  # Vector application icon
 ├── contrib/
-│   ├── crimp.desktop          # Launcher do menu aplikací (jako qpwgraph -> crimp-ui)
-│   ├── crimp.service          # systemd --user jednotka pro daemon
+│   ├── crimp.desktop          # Desktop application entry (`crimp-ui`)
+│   ├── crimp.service          # systemd --user unit for the daemon
 │   ├── crimp.spec             # Fedora / Ultramarine RPM spec
-│   └── PKGBUILD               # Arch / CachyOS balíček
+│   └── PKGBUILD               # Arch / CachyOS package recipe
 ├── .github/workflows/
-│   └── release.yml            # CI build & GitHub Releases (.tar.gz + .deb)
-├── crimp-proto/               # Lehké jádro bez C závislostí (config, detect, graph, rules, ipc)
-├── crimp-ui/                  # Ultralehký nativní GUI Patchbay & Settings (eframe/glow)
+│   └── release.yml            # CI build & versioned GitHub Releases (.tar.gz + .deb)
+├── crimp-proto/               # Pure Rust core (config, detect, graph, rules, ipc, update)
+├── crimp-ui/                  # Native GUI Patchbay, Settings & Rules (`eframe`/`glow`)
 └── src/                       # PipeWire daemon + CLI (`main.rs`, `pw_thread.rs`)
 ```
 
 ---
 
-## Ruční sestavení ze zdrojů
+## Build From Source
 
-Vyžaduje **Rust 1.100+** (`edition = "2024"`), hlavičky PipeWire a `clang`:
+Requires **Rust 1.100+** (`edition = "2024"`), PipeWire dev headers, and `clang`:
 
 - **Arch / CachyOS:** `sudo pacman -S pipewire clang pkgconf`
 - **Ubuntu / Debian:** `sudo apt install libpipewire-0.3-dev libspa-0.2-dev clang pkg-config`
@@ -78,11 +110,11 @@ Vyžaduje **Rust 1.100+** (`edition = "2024"`), hlavičky PipeWire a `clang`:
 cargo build --release --workspace
 ```
 
-Výstupní binárky: `target/release/crimp` (daemon + CLI) a `target/release/crimp-ui` (GUI).
+Binaries are written to `target/release/crimp` and `target/release/crimp-ui`.
 
 ---
 
-## Konfigurace (`~/.config/crimp/rules.toml`)
+## Configuration (`~/.config/crimp/rules.toml`)
 
 ```toml
 [ipc]
@@ -97,25 +129,27 @@ min_quantum = 64
 max_quantum = 2048
 allowed_rates = [44100, 48000, 96000]
 power_of_two_quantum = true
+enforce_default_sink = false
+enforce_default_source = false
 
 [[virtual_sink]]
-name = "crimp_stream_mix"
-description = "Crimp Stream Mix"
+name = "crimp_stream_game"
+description = "Stream-Game"
 channels = 2
 positions = ["FL", "FR"]
 
 [[deny]]
-name = "Zákaz HDMI monitoringu do Discordu"
+name = "Block HDMI monitor into Discord"
 enabled = true
 source = { node_name = "alsa_output.*hdmi*.monitor" }
 target = { application_name = "WEBRTC VoiceEngine" }
 
 [[route]]
-name = "Firefox do Crimp virtuální sběrnice"
+name = "Firefox to virtual bus"
 enabled = true
 exclusive = true
 source = { application_name = "Firefox" }
-target = { node_name = "crimp_stream_mix" }
+target = { node_name = "crimp_stream_game" }
 
 [[dsp_profile]]
 name = "DAW low-latency"
@@ -128,30 +162,37 @@ rate = 48000
 
 ---
 
-## CLI příkazy
+## CLI Reference
 
-| Příkaz | Popis |
+| Command | Description |
 | :--- | :--- |
-| `crimp` / `crimp daemon` | Spustí PipeWire daemon (včetně auto-reconnectu při restartu PipeWire) |
-| `crimp ui` | Otevře grafickou aplikaci `crimp-ui` |
-| `crimp doctor` | Ověří distribuci, `libpipewire-0.3`, socket, display a detekuje audio hardware |
-| `crimp auto [--apply]` | Automaticky navrhne (a s `--apply` uloží) bezpečná pravidla pro daný PC |
-| `crimp update [--check] [--force]` | Zkontroluje a nainstaluje nejnovější verzi z GitHubu (včetně restartu služby) |
-| `crimp settings [--json]` | Vypíše všechna živá PipeWire `Core` & `Metadata` nastavení a latenci |
-| `crimp set-setting <KLÍČ> <VAL\|auto>` | Živě změní PipeWire `settings` klíč (např. `clock.min-quantum 64`) |
-| `crimp set-default-sink <NAME\|auto>` | Přepne `default.audio.sink` |
-| `crimp set-default-source <NAME\|auto>` | Přepne `default.audio.source` |
-| `crimp set-quantum <N\|auto>` | Živě přepne `clock.force-quantum` |
-| `crimp set-rate <N\|auto>` | Živě přepne `clock.force-rate` |
-| `crimp status [--json]` | Stav běžícího daemona a počty blokací/rout |
-| `crimp graph [--json]` | Živý snímek uzlů, portů a linků |
-| `crimp block-list [--json]` | Posledních až 128 zablokovaných auto-linků |
-| `crimp check` | Offline validace `rules.toml` |
-| `crimp reload` | Okamžitý reload pravidel |
-| `crimp shutdown` | Čisté ukončení daemona |
+| `crimp` / `crimp daemon` | Start the PipeWire daemon (auto-reconnects on PipeWire restart) |
+| `crimp ui` | Launch `crimp-ui` |
+| `crimp doctor [--json]` | Check OS, `libpipewire-0.3`, socket, display server, and audio hardware |
+| `crimp auto [--apply] [--json]` | Detect output/mic/HDMI and suggest (or save) safe rules |
+| `crimp update [--check] [--force]` | Check and install the latest release from GitHub |
+| `crimp status [--json]` | Show daemon status and counters |
+| `crimp config [--json]` | Print active configuration (TOML or JSON) |
+| `crimp settings [--json]` | Show live PipeWire clock, metadata, and default devices |
+| `crimp set-setting <KEY> <VAL\|auto> [--json]` | Update a PipeWire `settings` metadata key |
+| `crimp set-default-sink <NAME\|auto> [--json]` | Switch `default.audio.sink` |
+| `crimp set-default-source <NAME\|auto> [--json]` | Switch `default.audio.source` |
+| `crimp enforce-default <sink\|source> <on\|off> [--json]` | Lock or respect external system default changes |
+| `crimp graph [--json]` | List live PipeWire nodes, ports, and links |
+| `crimp link <OUT_N:OUT_P> <IN_N:IN_P> [--no-persist] [--no-replace] [--json]` | Create a link |
+| `crimp unlink <LINK_ID> [--no-persist] [--json]` | Destroy a link |
+| `crimp virtual-sink <list\|add\|remove> [NAME] [--desc D] [--channels N] [--json]` | Manage virtual null sinks |
+| `crimp cleanup [--dry-run] [--json]` | Prune duplicate, disabled auto, and stale hardware rules |
+| `crimp block-list [--json]` | Show recent blocked auto-links |
+| `crimp ipc <JSON\|->` | Send a raw `IpcRequest` JSON payload to the daemon socket |
+| `crimp check [--json]` | Validate `rules.toml` offline |
+| `crimp reload [--json]` | Hot-reload `rules.toml` |
+| `crimp set-quantum <N\|auto> [--json]` | Set live `clock.force-quantum` |
+| `crimp set-rate <N\|auto> [--json]` | Set live `clock.force-rate` |
+| `crimp shutdown [--json]` | Cleanly stop the daemon |
 
 ---
 
-## Licence
+## License
 
-MIT — viz [`LICENSE`](LICENSE).
+MIT — see [`LICENSE`](LICENSE).

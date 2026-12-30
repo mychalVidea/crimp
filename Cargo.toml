@@ -24,14 +24,16 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Ultralehký PipeWire routing, virtual-sink & blocklist daemon pro Linux, který chrání uživatelskou audio topologii před nechtěným přepojováním WirePlumberu."
+description = "Ultra-lightweight PipeWire routing, virtual-sink & blocklist daemon for Linux that protects your audio topology from unwanted WirePlumber rewiring."
 keywords = ["pipewire", "audio", "routing", "daemon", "linux"]
 categories = ["multimedia::audio", "os::linux-apis"]
 
 [dependencies]
 crimp-proto = { workspace = true }
 pipewire = "0.10"
+serde = { workspace = true }
 serde_json = { workspace = true }
+toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 ctrlc = { version = "3.4", features = ["termination"] }
